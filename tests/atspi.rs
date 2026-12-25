@@ -4,7 +4,6 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -124,14 +123,14 @@ fn run_private_test() {
         .block_on(AtspiScanner::connect())
         .expect("connect to private accessibility bus");
 
-    let app = start_app(&fixture.binary, &display.display);
+    let app = start_app(&fixture.binary, &display.display, "");
     let window = active_window(app.pid());
     let found = scan_until(&runtime, &mut scanner, &window);
     assert!(!found.timed_out, "real app did not complete its first scan");
 
     // Let startup focus/cache signals settle, then measure an explicit cold query
     // followed immediately by an event-maintained warm hit.
-    thread::sleep(Duration::from_millis(100));
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
     scanner.invalidate();
     let cold = runtime.block_on(scanner.scan(window.clone()));
     assert!(
@@ -152,10 +151,78 @@ fn run_private_test() {
     );
     app.stop();
 
+    let dynamic = start_app(&fixture.binary, &display.display, "--dynamic");
+    let dynamic_window = active_window(dynamic.pid());
+    let before = scan_until(&runtime, &mut scanner, &dynamic_window);
+    assert_eq!(before.labels.len(), 1, "dynamic app starts with one button");
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(700)).await });
+    scanner.invalidate();
+    let after = runtime.block_on(scanner.scan(dynamic_window));
+    assert!(
+        !after.timed_out,
+        "dynamic scan timed out: {:?}",
+        after.error
+    );
+    assert_eq!(
+        after.labels.len(),
+        2,
+        "Collection must find a control missing from a stale Cache.GetItems"
+    );
+    dynamic.stop();
+
+    let menus = start_app(&fixture.binary, &display.display, "--menus");
+    let menus_window = active_window(menus.pid());
+    let found = scan_until(&runtime, &mut scanner, &menus_window);
+    assert_eq!(
+        found.labels.len(),
+        3,
+        "File/Edit Role::Menu entries and the button must all be labelled"
+    );
+    menus.stop();
+
+    let noisy = start_app(&fixture.binary, &display.display, "--noisy");
+    let noisy_window = active_window(noisy.pid());
+    let found = scan_until(&runtime, &mut scanner, &noisy_window);
+    assert_eq!(found.labels.len(), 3);
+    runtime.block_on(async { tokio::time::sleep(Duration::from_secs(3)).await });
+    for _ in 0..3 {
+        scanner.invalidate();
+        let result = runtime.block_on(scanner.scan(noisy_window.clone()));
+        assert!(
+            !result.timed_out,
+            "noisy target timed out: {:?}",
+            result.error
+        );
+        assert_eq!(result.labels.len(), 3);
+    }
+    noisy.stop();
+
+    let background_noise = start_app(&fixture.binary, &display.display, "--noisy");
+    let noise_window = active_window(background_noise.pid());
+    let found = scan_until(&runtime, &mut scanner, &noise_window);
+    assert_eq!(found.labels.len(), 3);
+    let quiet = start_app(&fixture.binary, &display.display, "");
+    let quiet_window = active_window(quiet.pid());
+    let found = scan_until(&runtime, &mut scanner, &quiet_window);
+    assert_eq!(found.labels.len(), 2);
+    runtime.block_on(async { tokio::time::sleep(Duration::from_secs(3)).await });
+    for _ in 0..3 {
+        scanner.invalidate();
+        let result = runtime.block_on(scanner.scan(quiet_window.clone()));
+        assert!(
+            !result.timed_out,
+            "unrelated noisy app stalled quiet scan: {:?}",
+            result.error
+        );
+        assert_eq!(result.labels.len(), 2);
+    }
+    quiet.stop();
+    background_noise.stop();
+
     // Register another real app first, then freeze only that owned process. The
     // registry and both buses remain responsive, so this specifically exercises
     // the unresponsive application's bulk Cache.GetItems call.
-    let frozen = start_app(&fixture.binary, &display.display);
+    let frozen = start_app(&fixture.binary, &display.display, "");
     let frozen_window = active_window(frozen.pid());
     let found = scan_until(&runtime, &mut scanner, &frozen_window);
     assert!(
@@ -203,7 +270,7 @@ fn scan_until(
             "accessible app did not appear: {:?}",
             result.error
         );
-        thread::sleep(Duration::from_millis(40));
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(40)).await });
     }
 }
 
@@ -220,8 +287,12 @@ fn active_window(pid: u32) -> ActiveWindow {
     }
 }
 
-fn start_app(binary: &Path, display: &str) -> OwnedChild {
-    let child = Command::new(binary)
+fn start_app(binary: &Path, display: &str, mode: &str) -> OwnedChild {
+    let mut command = Command::new(binary);
+    if !mode.is_empty() {
+        command.arg(mode);
+    }
+    let child = command
         .env("DISPLAY", display)
         .env("GDK_BACKEND", "x11")
         .env("GTK_MODULES", "gail:atk-bridge")

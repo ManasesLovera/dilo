@@ -78,32 +78,39 @@ pub struct Element {
     pub rect: Rect,
 }
 
+/// Roles included in a bulk Collection query for interactive controls.
+pub(crate) fn clickable_roles() -> &'static [Role] {
+    &[
+        Role::Button,
+        Role::CheckBox,
+        Role::CheckMenuItem,
+        Role::ComboBox,
+        Role::Entry,
+        Role::Link,
+        Role::ListItem,
+        Role::Menu,
+        Role::MenuItem,
+        Role::PageTab,
+        Role::PasswordText,
+        Role::PushButtonMenu,
+        Role::RadioButton,
+        Role::RadioMenuItem,
+        Role::ScrollBar,
+        Role::Slider,
+        Role::SpinButton,
+        Role::TableCell,
+        Role::TearoffMenuItem,
+        Role::Text,
+        Role::ToggleButton,
+        Role::TreeItem,
+    ]
+}
+
 /// Whether an accessible role can represent a control the user can click or focus.
 pub fn clickable_role(role: Role, states: &StateSet) -> bool {
     match role {
-        Role::Button
-        | Role::CheckBox
-        | Role::CheckMenuItem
-        | Role::ComboBox
-        | Role::Entry
-        | Role::Link
-        | Role::ListItem
-        | Role::MenuItem
-        | Role::PageTab
-        | Role::PasswordText
-        | Role::PushButtonMenu
-        | Role::RadioButton
-        | Role::RadioMenuItem
-        | Role::ScrollBar
-        | Role::Slider
-        | Role::SpinButton
-        | Role::TableCell
-        | Role::TearoffMenuItem
-        | Role::ToggleButton
-        | Role::TreeItem => true,
-        // Multi-line text is clickable only when it is an input, not a static label.
         Role::Text => states.contains(State::Editable) || states.contains(State::Focusable),
-        _ => false,
+        _ => clickable_roles().contains(&role),
     }
 }
 
@@ -136,7 +143,7 @@ pub fn make_labels(window: Rect, elements: impl IntoIterator<Item = Element>) ->
         ..window
     };
     let mut seen = HashSet::new();
-    let mut visible: Vec<Element> = elements
+    let visible: Vec<Element> = elements
         .into_iter()
         .filter(|element| visible_and_enabled(element.role, &element.states))
         .filter(|element| seen.insert(element.id.clone()))
@@ -146,12 +153,7 @@ pub fn make_labels(window: Rect, elements: impl IntoIterator<Item = Element>) ->
         })
         .collect();
 
-    visible.sort_by(|left, right| {
-        (left.rect.y, left.rect.x)
-            .cmp(&(right.rect.y, right.rect.x))
-            .then_with(|| left.id.path_as_str().cmp(right.id.path_as_str()))
-    });
-    visible
+    reading_order(visible)
         .into_iter()
         .enumerate()
         .map(|(index, element)| Label {
@@ -160,6 +162,75 @@ pub fn make_labels(window: Rect, elements: impl IntoIterator<Item = Element>) ->
             target: Target::Point,
         })
         .collect()
+}
+
+struct Row {
+    top: i32,
+    bottom: i32,
+    left: i32,
+    elements: Vec<Element>,
+}
+
+impl Row {
+    fn new(element: Element) -> Self {
+        Self {
+            top: element.rect.y,
+            bottom: element.rect.y.saturating_add_unsigned(element.rect.height),
+            left: element.rect.x,
+            elements: vec![element],
+        }
+    }
+
+    fn overlaps(&self, element: &Element) -> bool {
+        let top = element.rect.y;
+        let bottom = top.saturating_add_unsigned(element.rect.height);
+        top < self.bottom && self.top < bottom
+    }
+
+    fn add(&mut self, element: Element) {
+        self.top = self.top.min(element.rect.y);
+        self.bottom = self
+            .bottom
+            .max(element.rect.y.saturating_add_unsigned(element.rect.height));
+        self.left = self.left.min(element.rect.x);
+        self.elements.push(element);
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.top = self.top.min(other.top);
+        self.bottom = self.bottom.max(other.bottom);
+        self.left = self.left.min(other.left);
+        self.elements.extend(other.elements);
+    }
+}
+
+fn reading_order(elements: Vec<Element>) -> Vec<Element> {
+    let mut rows: Vec<Row> = Vec::new();
+    for element in elements {
+        let overlapping = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.overlaps(&element).then_some(index))
+            .collect::<Vec<_>>();
+        if let Some((&first, rest)) = overlapping.split_first() {
+            for &index in rest.iter().rev() {
+                let row = rows.remove(index);
+                rows[first].merge(row);
+            }
+            rows[first].add(element);
+        } else {
+            rows.push(Row::new(element));
+        }
+    }
+    rows.sort_by_key(|row| (row.top, row.left));
+    for row in &mut rows {
+        row.elements.sort_by(|left, right| {
+            (left.rect.x, left.rect.y)
+                .cmp(&(right.rect.x, right.rect.y))
+                .then_with(|| left.id.path_as_str().cmp(right.id.path_as_str()))
+        });
+    }
+    rows.into_iter().flat_map(|row| row.elements).collect()
 }
 
 #[cfg(test)]
@@ -188,6 +259,7 @@ mod tests {
     fn filtering_requires_a_clickable_role_and_interactive_states() {
         assert!(visible_and_enabled(Role::Button, &states()));
         assert!(visible_and_enabled(Role::Entry, &states()));
+        assert!(visible_and_enabled(Role::Menu, &states()));
         assert!(visible_and_enabled(
             Role::Text,
             &StateSet::new(
@@ -239,6 +311,25 @@ mod tests {
         assert_eq!(labels[0].rect.x, 110);
         assert_eq!(labels[1].rect.x, 130);
         assert_eq!(labels[2].rect.y, 240);
+    }
+
+    #[test]
+    fn vertically_overlapping_controls_form_a_left_to_right_row() {
+        let window = Rect {
+            x: 0,
+            y: 0,
+            width: 500,
+            height: 400,
+        };
+        let mut tall_right = element("/right", Role::Button, 66, 0);
+        tall_right.rect.height = 40;
+        let labels = make_labels(
+            window,
+            vec![tall_right, element("/left", Role::Button, 0, 8)],
+        );
+        assert_eq!(labels.len(), 2);
+        assert_eq!((labels[0].rect.x, labels[0].number), (0, 1));
+        assert_eq!((labels[1].rect.x, labels[1].number), (66, 2));
     }
 
     #[test]
