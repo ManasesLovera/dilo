@@ -408,23 +408,19 @@ pub fn detect(window_pid: u32) -> Presence {
     if herdr_clients == 0 {
         return Presence::Absent;
     }
-    if herdr_clients > 1 || ptyxis_agents > 1 {
+    if herdr_clients > 1 {
         return Presence::Uncertain;
     }
-    // These terminals share one process across several windows without a per-window
-    // agent count, so a herdr client in the tree does not prove which window shows it.
+    // These terminals share one process across several windows, and Ptyxis shares
+    // one process and one ptyxis-agent across all its windows and tabs. A herdr
+    // client in such a tree cannot be tied to the active window, so acting on it
+    // could close or switch a tab shown in another window.
     let shared_terminal = matches!(
         root_comm.as_str(),
         "gnome-terminal-server" | "xfce4-terminal" | "konsole"
-    );
+    ) || matches!(root_comm.as_str(), "ptyxis" | "ptyxis-agent")
+        || ptyxis_agents > 0;
     if shared_terminal {
-        return Presence::Uncertain;
-    }
-    // Ptyxis gives each window its own ptyxis-agent under the window's ptyxis
-    // process, including the shared --gapplication-service process. Exactly one
-    // agent in the tree ties the single herdr TUI to this window; two agents or none
-    // cannot.
-    if root_comm == "ptyxis" && ptyxis_agents != 1 {
         return Presence::Uncertain;
     }
     Presence::Active

@@ -98,9 +98,12 @@ close_tab = "ctrl+shift+w"
 terminal runs herdr, tab commands control herdr's own tabs through `herdr tab`
 (`list`, `focus` and `close`), staying inside the focused tab's workspace and
 wrapping around. Dilo ties herdr to the active terminal window through its
-`_NET_WM_PID` process tree and requires exactly one herdr TUI process (and for
-Ptyxis, exactly one `ptyxis-agent`). If that is uncertain, or herdr fails or
-times out, Dilo shows a notice, presses no keys and closes nothing.
+`_NET_WM_PID` process tree and requires exactly one herdr TUI process. Ptyxis
+shares one process and one `ptyxis-agent` across all windows and tabs, so Dilo
+cannot tie a herdr tab to the active Ptyxis window; while herdr is present in a
+Ptyxis process, tab commands show an uncertain notice, press no keys and close
+nothing. The same safe notice is used for other shared-terminal processes, or
+when herdr fails or times out.
 
 ### Chrome accessibility flag
 
