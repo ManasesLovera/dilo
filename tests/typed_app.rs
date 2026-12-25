@@ -5,10 +5,11 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -490,6 +491,16 @@ fn socket_ready(path: &Path) {
     }
 }
 
+fn request_in_thread(path: &Path, phrase: &str) -> mpsc::Receiver<io::Result<Reply>> {
+    let (tx, rx) = mpsc::channel();
+    let path = path.to_path_buf();
+    let phrase = phrase.to_owned();
+    thread::spawn(move || {
+        let _ = tx.send(ipc::request_command(&path, &phrase));
+    });
+    rx
+}
+
 fn ok(path: &Path, phrase: &str) -> String {
     match ipc::request_command(path, phrase) {
         Ok(Reply::Ok { result }) => result,
@@ -639,7 +650,6 @@ fn run_private() {
                 ),
             )
             .env("DILO_CHROME_LOG", &chrome_log)
-            .env("DILO_METRICS_REPORT", "1")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("NO_AT_BRIDGE")
             .env_remove("AT_SPI_BUS_ADDRESS")
@@ -828,17 +838,33 @@ fn run_private() {
     .unwrap();
     conn.flush().unwrap();
     thread::sleep(Duration::from_millis(120));
-    let socket_for_thread = socket_path.clone();
-    let scan_client = thread::spawn(move || ipc::request_command(&socket_for_thread, "etiquetas"));
+    let first_scan = request_in_thread(&socket_path, "etiquetas");
     thread::sleep(Duration::from_millis(35));
-    assert_eq!(ok(&socket_path, "para"), "stopped");
-    let reply = scan_client.join().expect("scan client thread");
-    match reply {
-        Ok(Reply::Error { message }) => {
-            assert_eq!(message, "cancelled", "pending scan reply");
+    let second_scan = request_in_thread(&socket_path, "etiquetas");
+    thread::sleep(Duration::from_millis(35));
+    // Superseding the first scan answers its client promptly instead of leaving
+    // it to hit the 15 s client timeout.
+    let superseded = first_scan
+        .recv_timeout(Duration::from_secs(1))
+        .expect("superseded scan client must be answered promptly")
+        .expect("socket reply");
+    assert_eq!(
+        superseded,
+        Reply::Error {
+            message: "rejected: stale".into()
         }
-        other => panic!("pending scan should be cancelled, got {other:?}"),
-    }
+    );
+    assert_eq!(ok(&socket_path, "para"), "stopped");
+    let pending = second_scan
+        .recv_timeout(Duration::from_secs(1))
+        .expect("cancelled scan client must be answered promptly")
+        .expect("socket reply");
+    assert_eq!(
+        pending,
+        Reply::Error {
+            message: "cancelled".into()
+        }
+    );
     assert_eq!(rejected(&socket_path, "clic 1"), "rejected: unknown label");
     click_app.signal("-CONT");
     thread::sleep(Duration::from_millis(100));

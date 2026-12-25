@@ -37,11 +37,7 @@ use crate::{
     config::{Chord, Config},
     core::{Core, Generation},
     ipc::{self, Reply, Request},
-    labels::{
-        Label, Target,
-        atspi::{AtspiScanner, ScanSource},
-        grid,
-    },
+    labels::{Label, Target, atspi::AtspiScanner, grid},
     messages::{
         Action, ActiveWindowInfo, Event as CoreEvent, Input, IoEvent, IoRequest, Notice, Outcome,
         Spoken, SttEvent, SttRequest, X11Event, X11Request,
@@ -273,6 +269,7 @@ fn run_inner(config: Config) -> Result<(), String> {
     let _ = signal_handle;
 
     if metrics.records().next().is_some() {
+        eprintln!("{}", metrics.log());
         eprintln!("{}", metrics.report());
     }
     Ok(())
@@ -298,6 +295,7 @@ fn route_actions(
                     metrics.set_result(id, "ok");
                     for other in pending.keys() {
                         if *other != id {
+                            metrics.set_result(*other, "cancelled");
                             send_complete(io_tx, *other, Outcome::Cancelled);
                         }
                     }
@@ -318,6 +316,12 @@ fn route_actions(
                 metrics.set_result(id, "rejected");
                 pending.remove(&id);
                 send_complete(io_tx, id, Outcome::Rejected(reason));
+            }
+            Action::Cancelled { id, reason } => {
+                if pending.remove(&id).is_some() {
+                    metrics.set_result(id, reason.name());
+                    send_complete(io_tx, id, Outcome::Rejected(reason));
+                }
             }
             Action::X11(request) => {
                 match &request {
@@ -540,17 +544,7 @@ fn io_thread(
                                             geometry: window.geometry,
                                         };
                                         let mut guard = scanner.lock().await;
-                                        let mut result = guard.scan(active.clone()).await;
-                                        // A bounds-only refresh is cheap; if a loaded machine
-                                        // made it miss its deadline, one retry recovers instead
-                                        // of falling back to the grid.
-                                        if result.labels.is_empty()
-                                            && result.timed_out
-                                            && result.source == ScanSource::Warm
-                                        {
-                                            result = guard.scan(active).await;
-                                        }
-                                        result.labels
+                                        guard.scan(active).await.labels
                                     }
                                     _ => Vec::new(),
                                 };

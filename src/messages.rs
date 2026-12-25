@@ -336,4 +336,10 @@ pub enum Action {
         id: CommandId,
         reason: Rejection,
     },
+    /// Work that was waiting (for example a scan) was superseded or cancelled.
+    /// Completes a waiting client only if its command is still pending.
+    Cancelled {
+        id: CommandId,
+        reason: Rejection,
+    },
 }

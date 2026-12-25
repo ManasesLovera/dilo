@@ -738,3 +738,74 @@ fn opening_chrome_adds_the_accessibility_flag() {
     let firefox: Vec<String> = vec!["firefox".into()];
     assert_eq!(dilo::config::chrome_argv(&firefox), firefox);
 }
+
+fn parsed_id(actions: &[Action], kind: &str) -> dilo::metrics::CommandId {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Parsed {
+                id,
+                kind: action_kind,
+            } if *action_kind == kind => Some(*id),
+            _ => None,
+        })
+        .expect("parsed command id")
+}
+
+fn cancelled(actions: &[Action], id: dilo::metrics::CommandId) -> bool {
+    actions.iter().any(|action| {
+        matches!(
+            action,
+            Action::Cancelled {
+                id: cancelled_id,
+                reason: Rejection::Stale,
+            } if *cancelled_id == id
+        )
+    })
+}
+
+#[test]
+fn superseded_scans_and_dropped_scans_settle_their_commands() {
+    let mut rig = Rig::new();
+    let first = rig.typed("etiquetas");
+    let first_id = parsed_id(&first, "labels");
+    let second = rig.typed("etiquetas");
+    assert!(cancelled(&second, first_id));
+    let second_id = parsed_id(&second, "labels");
+
+    // A window change drops the waiting scan too.
+    let dropped = rig.send(Event::X11(X11Event::WindowChanged));
+    assert!(cancelled(&dropped, second_id));
+
+    // Cancelling the typed box drops a waiting scan.
+    let third = rig.typed("etiquetas");
+    let third_id = parsed_id(&third, "labels");
+    let closed = rig.send(Event::X11(X11Event::TypedBox { open: false }));
+    assert!(cancelled(&closed, third_id));
+
+    // A later scan answer for a superseded request is ignored, and the latest
+    // one still shows labels.
+    let fourth = rig.typed("etiquetas");
+    let fourth_id = parsed_id(&fourth, "labels");
+    let (generation, scan) = scan_of(&fourth);
+    let fifth = rig.typed("etiquetas");
+    assert!(cancelled(&fifth, fourth_id));
+    let (new_generation, new_scan) = scan_of(&fifth);
+    let labels = [label(1, Target::Point)];
+    assert!(!shows_labels(&rig.scanned(generation, scan, &labels)));
+    assert!(shows_labels(&rig.scanned(
+        new_generation,
+        new_scan,
+        &labels
+    )));
+}
+
+#[test]
+fn timeout_settles_a_pending_scan() {
+    let mut rig = Rig::new();
+    rig.wake();
+    let actions = rig.typed("etiquetas");
+    let id = parsed_id(&actions, "labels");
+    let timeout = rig.wait(10);
+    assert!(cancelled(&timeout, id));
+}

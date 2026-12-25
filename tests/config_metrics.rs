@@ -134,4 +134,10 @@ fn steps_skip_missing_marks_and_old_records_are_dropped() {
     );
     assert_eq!(metrics.step(Step::SpeechEnd), None);
     assert_eq!(metrics.report().lines().count(), 2);
+    let log = metrics.log();
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.contains("kind=click"));
+    assert!(log.contains("engine=none"));
+    assert!(log.contains("result=pending"));
+    assert!(log.contains("Visible+"));
 }
