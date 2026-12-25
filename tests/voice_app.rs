@@ -453,9 +453,9 @@ fn window_pid(conn: &RustConnection, window: Window) -> Option<u32> {
         .atom;
     let reply = conn
         .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
-        .unwrap()
+        .ok()?
         .reply()
-        .unwrap();
+        .ok()?;
     reply.value32().and_then(|mut values| values.next())
 }
 
@@ -862,7 +862,7 @@ fn run_private() {
     reset_logs();
     let mut timeline = Timeline::new();
     timeline.room(1000);
-    timeline.say("dilo etiquetas", Lang::Es, 130);
+    timeline.say("hey dilo etiquetas", Lang::Es, 130);
     timeline.room(700);
     timeline.say("clic uno", Lang::Es, 130);
     timeline.room(900);
@@ -915,7 +915,9 @@ fn run_private() {
             && opened.contains(&format!("$(touch {})", pwned.display())),
         "unexpected launcher arguments: {opened:?}"
     );
-    println!("scenario 1: Spanish wake, click, scroll up/down, open without shell, para cancelled");
+    println!(
+        "scenario 1: Spanish hey dilo wake, click, scroll up/down, open without shell, para cancelled"
+    );
     stop_clean(&mut dilo);
 
     // --- Scenario 2: "hey dilo", pause, English commands, stop cancels ---
@@ -970,9 +972,16 @@ fn run_private() {
     timeline.room(1000);
     timeline.say("etiquetas", Lang::Es, 130);
     timeline.room(500);
-    timeline.say("hola dilo etiquetas", Lang::Es, 130);
+    // Bare "dilo" and near-homophones must not wake or run a command.
+    timeline.say("dilo etiquetas", Lang::Es, 130);
     timeline.room(500);
-    timeline.say("etiquetas dilo", Lang::Es, 130);
+    timeline.say("digo", Lang::Es, 130);
+    timeline.room(500);
+    timeline.say("digo etiquetas", Lang::Es, 130);
+    timeline.room(500);
+    timeline.say("hola hey dilo etiquetas", Lang::Es, 130);
+    timeline.room(500);
+    timeline.say("etiquetas hey dilo", Lang::Es, 130);
     timeline.room(500);
     timeline.say("digo que sí", Lang::Es, 130);
     timeline.room(500);
@@ -982,7 +991,7 @@ fn run_private() {
     timeline.room(600);
     timeline.say("abre terminal", Lang::Es, 130);
     timeline.room(900);
-    timeline.say("dilo etiquetas", Lang::Es, 130);
+    timeline.say("hey dilo etiquetas", Lang::Es, 130);
     timeline.room(800);
     timeline.say("clic uno", Lang::Es, 130);
     timeline.room(1200);
@@ -1003,7 +1012,7 @@ fn run_private() {
         lines(&log_path)
     );
     assert_eq!(count_line(&log_path, "button 1"), 0);
-    println!("scenario 3: wake position rejected non-wake phrases and kept the first-word rule");
+    println!("scenario 3: wake position rejected bare dilo, digo and non-wake phrases");
     stop_clean(&mut dilo);
 
     // --- Scenario 4a: Super+Space starts listening; pressed again cancels ---
@@ -1016,7 +1025,7 @@ fn run_private() {
     timeline.room(800);
     timeline.say("clic uno", Lang::Es, 130);
     timeline.room(1800);
-    timeline.say("dilo etiquetas", Lang::Es, 130);
+    timeline.say("hey dilo etiquetas", Lang::Es, 130);
     timeline.room(800);
     timeline.say("clic uno", Lang::Es, 130);
     timeline.room(1200);
@@ -1049,7 +1058,7 @@ fn run_private() {
     reset_logs();
     let mut timeline = Timeline::new();
     timeline.room(1000);
-    timeline.say("dilo etiquetas", Lang::Es, 130);
+    timeline.say("hey dilo etiquetas", Lang::Es, 130);
     timeline.room(700);
     timeline.say("etiquetas", Lang::Es, 130);
     timeline.room(700);
@@ -1122,7 +1131,7 @@ fn run_private() {
     );
     let mut timeline = Timeline::new();
     timeline.room(1000);
-    timeline.say("dilo etiquetas", Lang::Es, 130);
+    timeline.say("hey dilo etiquetas", Lang::Es, 130);
     timeline.room(700);
     // 41..48 are on the grid: "clic cuarenta" plus "y ocho" must wait and pick 48.
     timeline.say_trimmed("clic cuarenta", Lang::Es, 130);

@@ -341,9 +341,10 @@ fn wake() -> Result<(), Failure> {
                 let (mut woke, mut correct) = (0, 0);
                 for (phrase, _) in phrases {
                     // The name of the program is a Spanish word in both languages.
-                    let mut clip = common::synth(&format!("dilo{pause}{phrase}"), Lang::Es, speed)?;
+                    let mut clip =
+                        common::synth(&format!("hey dilo{pause}{phrase}"), Lang::Es, speed)?;
                     if lang == Lang::En {
-                        clip = common::synth("dilo", Lang::Es, speed)?;
+                        clip = common::synth("hey dilo", Lang::Es, speed)?;
                         clip.truncate(common::voiced_len(&clip));
                         if pause == ", " {
                             clip.resize(clip.len() + SAMPLE_RATE as usize / 10, 0);
@@ -376,7 +377,10 @@ fn wake() -> Result<(), Failure> {
         }
     }
     let unrelated = [
+        "digo",
+        "digo etiquetas",
         "digo que sí",
+        "dilo etiquetas",
         "el hilo",
         "hola mundo",
         "dímelo mañana",

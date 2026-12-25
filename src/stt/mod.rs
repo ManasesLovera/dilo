@@ -81,12 +81,15 @@ const LEAD_IN: usize = 15;
 const LONGEST_PHRASE: Duration = Duration::from_secs(15);
 /// Time without audio after which the microphone counts as lost.
 const LOST: Duration = Duration::from_millis(300);
-/// How far after the detected voice onset the wake words may start. Anything later
-/// was not the first word after silence.
-const WAKE_START_MARGIN: usize = SAMPLE_RATE as usize / 4;
+/// How far after the detected voice onset the wake phrase may start. Anything later
+/// was not the first words after silence.
+const WAKE_START_MARGIN: usize = SAMPLE_RATE as usize / 8;
 /// Voiced audio allowed after a bare wake word; more means the phrase was longer and
 /// the rest went unrecognized.
 const WAKE_TRAILING_MARGIN: usize = SAMPLE_RATE as usize / 10;
+/// Longest gap between "hey" and "dilo" inside the wake phrase. A longer gap is a
+/// separate word stream such as "tengo un hilo".
+const WAKE_WORD_GAP: usize = SAMPLE_RATE as usize * 60 / 1000;
 
 /// Turns microphone audio into recognized commands. It runs on the STT thread.
 pub struct Listener {
@@ -318,10 +321,10 @@ impl Listener {
         Ok(())
     }
 
-    /// The wake words at the start of `words`, when they are whole and confident.
+    /// The wake phrase "hey dilo" at the start of `words`, when whole and confident.
+    /// Bare "dilo" does not wake, so normal speech such as "digo" is not an activation.
     fn wake_words(&self, words: &[Word]) -> Option<usize> {
         match words {
-            [first, ..] if first.text == WAKE && first.confidence >= self.min_confidence => Some(1),
             [hey, dilo, ..] if hey.text == "hey" && dilo.text == WAKE => {
                 let confidence = (hey.confidence + dilo.confidence) * 0.5;
                 (confidence >= self.min_confidence).then_some(2)
@@ -364,11 +367,14 @@ impl Listener {
             let rest_ok = rest.is_empty()
                 || ((free_text || rest_text.1 >= self.min_confidence)
                     && command::parse(&rest_text.0, &self.apps).is_some());
-            // The wake words must be the first thing said after silence, and a bare
-            // wake word must not have unheard speech after it.
+            // The wake phrase must be the first thing said after silence, its two
+            // words must be close together, and a bare wake phrase must not have
+            // unheard speech after it.
             let first_ok = wake_start <= phrase.voice_start + WAKE_START_MARGIN;
+            let close =
+                heard.es[wake_len - 1].start <= heard.es[0].end.saturating_add(WAKE_WORD_GAP);
             let bare_ok = !rest.is_empty() || phrase.voiced_end <= wake_end + WAKE_TRAILING_MARGIN;
-            if first_ok && rest_ok && bare_ok {
+            if first_ok && close && rest_ok && bare_ok {
                 heard.wake = true;
                 heard.command_start = wake_end;
                 heard.es.drain(..wake_len);
@@ -428,6 +434,11 @@ impl Listener {
     ) -> Result<(), SttError> {
         let silence_confirmed = Instant::now();
         if heard.wake {
+            // A cancel changes the generation, so a wake word heard before it
+            // must not reactivate listening or run its joined command.
+            if !self.generation.is_current(phrase.generation) {
+                return Ok(());
+            }
             events.push(SttEvent::Wake);
         } else if self.state == State::Idle {
             return Ok(());

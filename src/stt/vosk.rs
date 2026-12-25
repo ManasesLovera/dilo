@@ -23,10 +23,11 @@ use crate::{
 
 /// The wake word. It is not in the English model's vocabulary.
 pub const WAKE: &str = "dilo";
-/// The longer wake form the user approved. Both words must come first after silence.
+/// The wake phrase accepted while idle. Both words must come first after silence;
+/// bare `dilo` and `dilo <command>` no longer wake (user decision, 2026-12-25).
 pub const HEY_WAKE: &str = "hey dilo";
-/// Wake phrases accepted while idle, longest first so "hey dilo" is matched first.
-pub const WAKE_FORMS: [&str; 2] = [HEY_WAKE, WAKE];
+/// Wake phrases accepted while idle.
+pub const WAKE_FORMS: [&str; 1] = [HEY_WAKE];
 
 /// Stands for any speech outside the grammar.
 const UNKNOWN: &str = "[unk]";
@@ -73,8 +74,9 @@ const ENGLISH: &[&str] = &[
 
 /// The phrases one model listens for. `labels` are the numbers on screen.
 ///
-/// Every command also appears joined to each wake form, because "dilo" as a separate
-/// phrase was lost in continuous speech. With `wake_word` off, idle hears nothing.
+/// Every command also appears joined to the wake phrase, because "hey dilo" as
+/// separate phrases was lost in continuous speech. With `wake_word` off, idle hears
+/// nothing.
 pub fn grammar(
     lang: Lang,
     apps: &Apps,
@@ -576,12 +578,19 @@ mod tests {
             &[7],
             State::Listening,
             true,
+            "hey dilo clic siete"
+        ));
+        assert!(!has(
+            Lang::Es,
+            &[7],
+            State::Listening,
+            true,
             "dilo clic siete"
         ));
         assert!(!has(Lang::Es, &[7], State::Listening, true, "clic ocho"));
-        // Idle hears commands only after a wake form.
+        // Idle hears commands only after the wake phrase.
         assert!(!has(Lang::Es, &[7], State::Idle, true, "clic siete"));
-        assert!(has(Lang::Es, &[7], State::Idle, true, "dilo clic siete"));
+        assert!(!has(Lang::Es, &[7], State::Idle, true, "dilo clic siete"));
         assert!(has(
             Lang::Es,
             &[7],
@@ -601,7 +610,7 @@ mod tests {
             &[7],
             State::Listening,
             false,
-            "dilo clic siete"
+            "hey dilo clic siete"
         ));
         assert!(has(Lang::Es, &[7], State::Listening, false, "clic siete"));
         for (lang, stop) in [(Lang::Es, "para"), (Lang::En, "stop")] {

@@ -22,6 +22,7 @@ mod common;
 /// A listener fed as fast as it can decode.
 struct Rig {
     listener: Listener,
+    generation: Generation,
     stream: u64,
     now: Instant,
 }
@@ -36,12 +37,14 @@ impl Rig {
             eprintln!("SKIPPED: {problem}");
             return None;
         }
-        let mut listener = Listener::new(&config, Generation::default()).unwrap();
+        let generation = Generation::default();
+        let mut listener = Listener::new(&config, generation.clone()).unwrap();
         let labels = (1..=40).collect();
         listener.request(SttRequest::SetLabels(labels)).unwrap();
         listener.request(SttRequest::SetState(state)).unwrap();
         Some(Self {
             listener,
+            generation,
             stream: 1,
             now: Instant::now(),
         })
@@ -153,6 +156,9 @@ fn idle_needs_the_wake_word() {
         "{events:?}"
     );
     let events = rig.say("dilo etiquetas", Lang::Es);
+    assert_eq!(wakes(&events), 0, "{events:?}");
+    assert!(commands(&events, Lang::Es).is_empty());
+    let events = rig.say("hey dilo etiquetas", Lang::Es);
     assert!(matches!(events[1], SttEvent::Wake), "{events:?}");
     assert_eq!(commands(&events, Lang::Es), [Command::Labels]);
 }
@@ -261,35 +267,36 @@ fn free_text() {
 }
 
 #[test]
-fn both_wake_forms_and_a_pause_after_the_wake_word() {
+fn hey_dilo_joined_and_with_a_pause_after_the_wake_phrase() {
     let Some(mut rig) = Rig::new(State::Idle) else {
         return;
     };
-    for text in ["dilo etiquetas", "hey dilo etiquetas"] {
+    let events = rig.say("hey dilo etiquetas", Lang::Es);
+    assert_eq!(wakes(&events), 1, "{events:?}");
+    assert_eq!(commands(&events, Lang::Es), [Command::Labels]);
+    // Bare "dilo" and joined "dilo <command>" no longer wake.
+    for text in ["dilo etiquetas", "dilo", "digo", "digo etiquetas"] {
         let events = rig.say(text, Lang::Es);
-        assert_eq!(wakes(&events), 1, "{text}: {events:?}");
-        assert_eq!(commands(&events, Lang::Es), [Command::Labels], "{text}");
+        assert_eq!(wakes(&events), 0, "{text}: {events:?}");
+        assert!(commands(&events, Lang::Es).is_empty(), "{text}");
     }
-    // "dilo", a short pause, then the command in either language.
-    for (wake, command, lang) in [
-        ("dilo", "etiquetas", Lang::Es),
-        ("hey dilo", "labels", Lang::En),
-    ] {
+    // "hey dilo", a short pause, then the command in either language.
+    for (command, lang) in [("etiquetas", Lang::Es), ("labels", Lang::En)] {
         let mut rig = Rig::new(State::Idle).unwrap();
         let audio = [
             common::room(8000),
-            common::synth(wake, Lang::Es, 175).unwrap(),
+            common::synth("hey dilo", Lang::Es, 175).unwrap(),
             common::room(16000),
             common::synth(command, lang, 150).unwrap(),
             common::room(12000),
         ]
         .concat();
         let events = rig.feed_with_core(&audio);
-        assert_eq!(wakes(&events), 1, "{wake}/{command}: {events:?}");
+        assert_eq!(wakes(&events), 1, "hey dilo/{command}: {events:?}");
         assert_eq!(
             commands(&events, lang).first().map(Command::kind),
             Some("labels"),
-            "{wake}/{command}"
+            "hey dilo/{command}"
         );
     }
 }
@@ -300,7 +307,13 @@ fn the_wake_word_must_be_the_first_word_after_silence() {
         return;
     };
     for (text, lang) in [
+        ("dilo", Lang::Es),
+        ("dilo etiquetas", Lang::Es),
+        ("digo", Lang::Es),
+        ("digo etiquetas", Lang::Es),
         ("hola dilo etiquetas", Lang::Es),
+        ("hola hey dilo etiquetas", Lang::Es),
+        ("etiquetas hey dilo", Lang::Es),
         ("etiquetas dilo", Lang::Es),
         ("etiquetas", Lang::Es),
         ("el hilo", Lang::Es),
@@ -314,16 +327,65 @@ fn the_wake_word_must_be_the_first_word_after_silence() {
 }
 
 #[test]
+fn a_cancelled_wake_phrase_does_not_activate_listening() {
+    let Some(mut rig) = Rig::new(State::Listening) else {
+        return;
+    };
+    let audio = [
+        common::room(8000),
+        common::synth("hey dilo etiquetas", Lang::Es, 175).unwrap(),
+        common::room(12000),
+        common::synth("etiquetas", Lang::Es, 175).unwrap(),
+        common::room(12000),
+    ]
+    .concat();
+    let mut events = Vec::new();
+    let mut cancelled = false;
+    for chunk in audio.chunks(FRAME_SAMPLES) {
+        let mut samples = [0; FRAME_SAMPLES];
+        samples[..chunk.len()].copy_from_slice(chunk);
+        rig.now += FRAME_TIME;
+        let frame = Frame {
+            stream: rig.stream,
+            end: rig.now,
+            samples,
+        };
+        let new = rig.listener.push(&frame, || "fake".into()).unwrap();
+        if !cancelled
+            && new
+                .iter()
+                .any(|event| matches!(event, SttEvent::SpeechStarted))
+        {
+            // What Core::cancel does for a second Super+Space or para.
+            rig.generation.cancel();
+            rig.listener
+                .request(SttRequest::SetState(State::Idle))
+                .unwrap();
+            cancelled = true;
+        }
+        events.extend(new);
+    }
+    assert!(cancelled);
+    assert_eq!(wakes(&events), 0, "stale wake reactivated: {events:?}");
+    assert!(
+        commands(&events, Lang::Es).is_empty(),
+        "stale command ran: {events:?}"
+    );
+}
+
+#[test]
 fn the_wake_word_setting_can_disable_it() {
     let (config, errors) = Config::parse("wake_word = false");
     assert_eq!(errors, []);
     let Some(mut rig) = Rig::with_config(config, State::Idle) else {
         return;
     };
-    let events = rig.say("dilo etiquetas", Lang::Es);
-    assert_eq!(wakes(&events), 0, "{events:?}");
-    assert!(commands(&events, Lang::Es).is_empty());
-    assert!(!events.iter().any(|e| matches!(e, SttEvent::SpeechStarted)));
+    for text in ["hey dilo etiquetas", "dilo etiquetas"] {
+        let events = rig.say(text, Lang::Es);
+        assert_eq!(wakes(&events), 0, "{text}: {events:?}");
+        assert!(commands(&events, Lang::Es).is_empty(), "{text}");
+        assert!(!events.iter().any(|e| matches!(e, SttEvent::SpeechStarted)));
+    }
     // After Super+Space, commands work without the wake word.
     rig.listener
         .request(SttRequest::SetState(State::Listening))
@@ -396,7 +458,12 @@ fn false_activations_over_a_long_non_command_sample() {
         return;
     };
     let phrases = [
+        ("digo", Lang::Es),
+        ("digo etiquetas", Lang::Es),
         ("digo que sí", Lang::Es),
+        ("digo que no", Lang::Es),
+        ("dilo", Lang::Es),
+        ("dilo etiquetas", Lang::Es),
         ("el hilo", Lang::Es),
         ("hola mundo", Lang::Es),
         ("dímelo mañana", Lang::Es),
@@ -406,7 +473,6 @@ fn false_activations_over_a_long_non_command_sample() {
         ("dile que venga", Lang::Es),
         ("buenos días", Lang::Es),
         ("la película empieza ahora", Lang::Es),
-        ("digo que no", Lang::Es),
         ("hola dilo", Lang::Es),
         ("qué tal estás", Lang::Es),
         ("no lo sé", Lang::Es),
@@ -445,7 +511,10 @@ fn false_activations_over_a_long_non_command_sample() {
             clips.push(common::synth(text, lang, speed).unwrap());
         }
     }
-    for _ in 0..2 {
+    // 18 repetitions give more than an hour of synthetic non-command audio.
+    // The rare phrase "hey digo" is a known residual false wake documented in
+    // its own test above, not part of this normal-speech sample.
+    for _ in 0..18 {
         for clip in &clips {
             total_samples += clip.len() + 8000 + 12000;
             let audio = [common::room(8000), clip.clone(), common::room(12000)].concat();
@@ -458,9 +527,30 @@ fn false_activations_over_a_long_non_command_sample() {
     println!(
         "false activations: {false_wakes} in {minutes:.1} minutes of synthetic non-command audio ({rate:.2}/hour)"
     );
+    assert!(
+        minutes >= 60.0,
+        "sample too short for the one-per-hour target: {minutes:.1} min"
+    );
     assert_eq!(
         false_wakes, 0,
         "{false_wakes} false activations in {minutes:.1} min"
+    );
+}
+
+#[test]
+fn known_residual_hey_digo_false_wake_is_reported() {
+    let Some(mut rig) = Rig::new(State::Idle) else {
+        return;
+    };
+    // Accepted by the user on 2026-12-25 with the "hey dilo only" decision:
+    // the small model cannot separate synthetic "hey digo" from "hey dilo".
+    // This test documents the residual risk instead of hiding it; if it stops
+    // waking, update this test and the documentation.
+    let events = rig.say("hey digo", Lang::Es);
+    assert_eq!(
+        wakes(&events),
+        1,
+        "hey digo changed; update the documented residual risk: {events:?}"
     );
 }
 

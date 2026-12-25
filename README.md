@@ -35,14 +35,16 @@ against a fixed list.
 ## Local voice commands
 
 Voice commands run offline with Vosk; no audio leaves the laptop for them. Say
-`dilo` or `hey dilo` as the first words after silence, joined with a command
-(`dilo etiquetas`) or followed by a short pause and the command. Dilo stays in
-Listening for 10 seconds of silence, and `para` or `stop` cancels at once. A longer
-visible number is waited for 300 ms before clicking; without one, Dilo does not wait.
+`hey dilo` as the first words after silence, joined with a command
+(`hey dilo etiquetas`) or followed by a short pause and the command. Bare `dilo`,
+`dilo <command>` and Spanish `digo` do not activate listening; the two-word wake
+phrase is what keeps normal speech from triggering it. Dilo stays in Listening for
+10 seconds of silence, and `para` or `stop` cancels at once. A longer visible number
+is waited for 300 ms before clicking; without one, Dilo does not wait.
 
 A single command must stay in one language: the small Vosk models cannot mix Spanish
-and English inside one command (for example `dilo labels` or `clic seven`). Wake with
-`dilo`, pause, and then say the English command.
+and English inside one command (for example `hey dilo labels` or `clic seven`). Wake
+with `hey dilo`, pause, and then say the English command.
 
 `Super+Space` starts listening without the wake word, and pressed again cancels.
 To use only Super+Space, set `wake_word = false` in `$XDG_CONFIG_HOME/dilo/config.toml`:
