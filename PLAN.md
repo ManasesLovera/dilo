@@ -1,7 +1,8 @@
 # Dilo implementation plan
 
 Status: approved on 2026-12-25. The system packages are installed. Implementation runs
-as one pull request per task, and no OpenRouter credit has been spent.
+as one pull request per task, and no OpenRouter credit has been spent. The M0 checks
+that need no logout are done, see section 9; the Xfce session is still untested.
 
 **UNVERIFIED** marks anything not confirmed on this laptop or in a primary source.
 Time budgets are design goals to measure, not results.
@@ -57,11 +58,11 @@ USB headset is saved as the default input but is unplugged.
 | # | Check | Status |
 | --- | --- | --- |
 | 1 | Session type | **Done.** Wayland today; Xfce on X11 from M0 |
-| 2 | AT-SPI exposure | **Partial.** See the next table; repeated in Xfce for your everyday apps |
+| 2 | AT-SPI exposure | **Partial.** Chrome, Sideboard, Claude Desktop (login screen) and Zed checked on a private X server, section 9. Your everyday apps in Xfce, Ptyxis on X11 and Spotify remain |
 | 3 | Provider selection | **Documentation conflicts.** The API reference and speech-to-text guide list `order`, `only` and `ignore`. The transcription tutorial, updated 2026-09-24, says they are not applied. UNVERIFIED until a live call |
-| 4 | Vosk and Whisper latency, 20 commands | **Not run.** Vosk is timed in M0 with synthetic speech; Whisper waits for M5 |
+| 4 | Vosk and Whisper latency, 20 commands | **Vosk done** with synthetic speech, section 9: speed passes; the wake word and the choice between languages do not. Whisper waits for M5 |
 | 5 | Accuracy, 10 mixed phrases | **Postponed** until you want to record |
-| 6 | Crate maintenance | **Done** for direct dependencies, section 4. Transitive dependencies are checked in M0 |
+| 6 | Crate maintenance | **Done.** Direct dependencies in section 4; audit of all of them in section 9 |
 
 AT-SPI results in the current Wayland session, with `toolkit-accessibility` off:
 
@@ -279,9 +280,12 @@ module and the rule becomes `deny` with a single exception.
   name. Commands and dictation can therefore change engine separately.
 - **Two languages:** the Spanish and English small models hear the same audio, each
   with its own restricted vocabulary. A phrase runs only if one model matches a whole
-  command. If both match different commands, the higher confidence wins; if they are
-  close, nothing runs. App names work in both languages through aliases. Mixing inside
-  one command, such as "clic seven", is not covered in the first iteration.
+  command. `para` and `stop` win over any conflict, so a cancel is never swallowed. How
+  to choose when the models match other different commands is **open and must be
+  decided before M2**: M0 showed that neither comparing confidence nor running nothing
+  is good enough, section 9. The 160 ms of silence is fed to both models before asking
+  for the result. App names work in both languages through aliases. Mixing inside one
+  command, such as "clic seven", is not covered in the first iteration.
 - **Microphones:** Dilo follows the system default input and reconnects when a headset
   is plugged in or removed. A setting can pin one device. The silence threshold adapts
   to each microphone.
@@ -291,8 +295,8 @@ module and the rule becomes `deny` with a single exception.
   they act on herdr's tabs through `herdr tab`; otherwise they act on Ptyxis tabs.
 - **Vocabulary:** command words, app aliases and the label numbers on screen. The
   `vosk` 0.3.1 crate can set a grammar only when creating a recognizer, so Dilo
-  prepares a new recognizer when labels change. The cost is UNVERIFIED. If it is too
-  high, use a fixed 1 to 99 grammar and reject numbers that are not shown.
+  prepares a new recognizer when labels change. M0 measured about 1.5 ms, so this is
+  cheap enough.
 - **Overlay:** an override-redirect ARGB window over the active window, with an empty
   input region so clicks pass through. Cairo draws to memory and x11rb uploads it.
 - **Typing Spanish:** XTEST sends key codes, not characters. Characters missing from
@@ -307,8 +311,8 @@ module and the rule becomes `deny` with a single exception.
 ## 4. Crates
 
 Versions, dates and licenses come from crates.io on 2026-12-25. The OSV database
-listed no advisory for any version below. Transitive dependencies are still
-UNVERIFIED and will be checked with `cargo-audit` and `cargo-deny` in M0.
+listed no advisory for any version below. Transitive dependencies were checked with
+`cargo-audit` and `cargo-deny`, section 9.
 
 | Crate | Version | Purpose | License | Maintenance |
 | --- | --- | --- | --- | --- |
@@ -336,7 +340,7 @@ UNVERIFIED and will be checked with `cargo-audit` and `cargo-deny` in M0.
 | webrtc-vad | Last release 2019 |
 | rustpotter (wake word) | Last release 2023; Vosk can detect the wake word |
 | global-hotkey | x11rb already covers one hotkey |
-| rubato | Not needed if the audio system delivers 16 kHz; check in M0 |
+| rubato | Not needed if the audio system delivers 16 kHz; still UNVERIFIED |
 | tokio-tungstenite | Only needed if the WebSocket fallback is approved |
 
 ### libvosk
@@ -347,8 +351,7 @@ UNVERIFIED and will be checked with `cargo-audit` and `cargo-deny` in M0.
   still active (last push 2026-12-15) and uses Apache-2.0.
 - Models: `vosk-model-small-es-0.42` (39 MB) and `vosk-model-small-en-us-0.15`
   (40 MB). Vosk's model page lists both as Apache 2.0.
-- **Memory risk:** two models may not fit in the 400 MB target. If M0 shows this, you
-  choose between raising the target and using one language at a time.
+- **Memory:** both models fit; M0 measured a 233 MB peak against the 400 MB target.
 - Proposed location: `~/.local/share/dilo/`, with recorded SHA-256 checksums.
   `build.rs` reads `VOSK_LIB_DIR` and sets the runtime path, so no system-wide
   library is installed.
@@ -376,8 +379,8 @@ decide what to improve before starting M4.
 
 ### M0: throwaway checks
 
-Code lives on a `spike/m0` branch and is never merged. The output is a results table
-added to this plan.
+Code is throwaway, kept outside the repository and never committed. The output is a
+results table added to this plan.
 
 Tasks:
 
@@ -672,5 +675,170 @@ minimum charge per request would reduce this and is UNVERIFIED through OpenRoute
 
 ### Next step
 
-Start M0. You will need to enter your `sudo` password and then log in to the Xfce
-session.
+Start M1. Before M2, decide how to handle the wake word and how to choose between the
+two languages (section 9). The checks that need you to log in to the Xfce session are
+listed at the end of section 9.
+
+## 9. M0 results
+
+Measured on 2026-12-25 on this laptop (i7-4712MQ) while GNOME and other programs were
+running. Swap was full (4.0 of 4.0 GiB) throughout. All X11 tests used a private Xvfb
+display at 1920x1080 with xfwm4, its own D-Bus and accessibility bus, and a temporary
+`HOME`. These are not results from the real Xfce session.
+
+### Targets missed or at risk
+
+| Finding | Effect on the design |
+| --- | --- |
+| **The wake word fails in continuous speech.** Said at normal speed as `dilo <command>`, "dilo" was lost | M2 cannot assume it works. See the wake word table below |
+| **The wake word also triggers on other words.** 3 of 10 unrelated phrases at speed 130 | The M2 limit of one false activation per hour is at risk |
+| **Choosing between the languages is open.** Confidence cannot be compared, and running nothing on disagreement blocked 32 of 85 correct Spanish numbers and 26 of 93 English ones | M2's targets (95% correct, no wrong command) are at serious risk. Decide before M2, see below |
+| Spanish heard "clic treinta y dos" as "clic treinta y ocho", one of 14 wrong Spanish numbers in 99 | Wrong clicks are possible. Test numbers first in the live test |
+| Chrome exposes 2 nodes and nothing to label without `--force-renderer-accessibility` | Start Chrome with the flag, or use the grid until the M4 extension |
+| Reading Chrome node by node took 168 ms and Sideboard 158 ms (Python), over the 120 ms cold budget | Use AT-SPI Collection where it exists (Chrome: 6 ms with positions). Sideboard has no Collection, so it needs a warm cache; a cold `etiquetas` there would miss the 200 ms total |
+| Overlay draw and upload p95 was 37 ms against a 35 ms budget, drawing only two rectangles | Real labels will cost more. Measure again in M1 |
+| Decode p95 was 47 ms against a 40 ms step budget | No change: end of speech to result is about 210 ms, under the 300 ms target |
+
+### Speech: Vosk with synthetic speech
+
+Method: 20 commands per language from section 2, made with `espeak-ng` (`es-419` and
+`en-us`) as 16 kHz mono WAV. Both small models ran in two threads with restricted
+grammars (1 to 99 labels), fed 20 ms chunks in real time. Each of the 40 clips ran 5
+times without and 5 times with 160 ms of trailing silence, using `vosk` 0.3.1 and
+libvosk 0.3.45. The time is from the last chunk until both results were ready.
+
+| Measure | Median | p95 | Max |
+| --- | --- | --- | --- |
+| Decode after the last audio, load average 2 to 4 | 23 ms | 47 ms | 65 ms |
+| Decode after 160 ms of silence, load average 2 to 4 | 23 ms | 48 ms | 63 ms |
+| Decode after the last audio, load average 8 to 11 | 27 ms | 52 ms | 886 ms |
+| Create a recognizer, 30 or 99 labels | 0.5 to 1.1 ms | 1.4 ms | 1.4 ms |
+
+The first recognizer under load once took 73 ms. Loading a model took 0.7 to 1.3 s.
+Peak RSS of the test process with both models was **233 to 238 MB** (target 400 MB),
+with nothing swapped out.
+
+Recognition is not an accuracy result for your voice. With 160 ms of silence, English
+matched 20 of 20 and Spanish 17 of 20. The Spanish misses were "clic treinta y dos",
+"tab" (English caught it) and "abre chrome". Without the silence Spanish also lost
+"borra" and the "c" of "control c".
+
+### Choosing between the languages
+
+Method: `clic 1` to `clic 99` and `click 1` to `click 99`, one synthetic sample each,
+through both models with 160 ms of silence and a 0.6 confidence floor. The rule tested
+runs a number only when the models do not give different valid numbers.
+
+| Spoken | Right for its own model | Right under the rule | Correct but blocked | Wrong number accepted |
+| --- | --- | --- | --- | --- |
+| Spanish | 85 of 99 | 53 of 99 | 32 | 7 |
+| English | 93 of 99 | 67 of 99 | 26 | 4 |
+
+For example, Spanish "clic veinte" was heard correctly (0.98), but English returned
+"click ninety" (1.00). Comparing confidence fails too: for "clic treinta y dos",
+English returned "click twenty four" at 0.95 to 1.00. English "escape" was also heard
+by Spanish as "escribe" (0.82 to 0.96), a conflict if `escribe` counts as a command.
+No replacement rule has been measured.
+
+### Missing words and aliases
+
+| Word | Spanish model | English model | Smallest workaround |
+| --- | --- | --- | --- |
+| `etiquetas`, `dilo`, `clic` | Present | `etiquetas`, `dilo` missing | None needed: they are Spanish words |
+| `labels`, `click` | `labels` missing | Present | None needed |
+| `chrome` | Present, but "abre chrome" was not recognized | Present | Alias `navegador` |
+| `zed` | Missing | Present | Alias `editor` |
+| `sideboard` | Missing | Present | Alias `pizarra` |
+| `herdr` | Missing | Missing; "open herdr" ran as "open terminal" | Alias `agentes` |
+| `ptyxis` | Missing | Missing | Alias `terminal` |
+| `terminal`, `spotify`, `claude`, `dani` | Present | Present | None needed |
+
+The aliases `navegador`, `editor`, `pizarra`, `agentes` and `terminal` were each
+recognized once from Spanish synthetic speech.
+
+### Wake word
+
+Spanish model, 8 commands after "dilo", one pass each. "Joined" adds each whole
+`dilo <command>` phrase to the grammar. Speed is the `espeak-ng -s` value.
+
+| Speech | Separate words | Joined phrases |
+| --- | --- | --- |
+| Speed 175, no pause | 0 of 8 | 1 of 8 |
+| Speed 130, no pause | 4 of 8 | 8 of 8 |
+| Speed 175, comma after "dilo" | 0 of 8 | 8 of 8 |
+| Speed 130, comma after "dilo" | 8 of 8 | 8 of 8 |
+
+A recognizer that knows only "dilo" heard it 0 of 8 times at speed 175 and 8 of 8 at
+130. At speed 130 it also heard "dilo" in 3 of 10 unrelated phrases: "digo que sí", "el
+hilo" and "hola mundo". This puts M2's limit of one false activation per hour at risk.
+Synthetic speech may be the cause, so this is UNVERIFIED with your voice. Proposed for
+M2: joined phrases, then test with your voice. If that fails, you choose between a pause
+after "dilo", another wake word, or the hotkey only.
+
+### Overlay and typing
+
+| Check | Result |
+| --- | --- |
+| ARGB transparency | Passed: 50% red over white read back as (255, 127, 127) |
+| Click-through, empty input region | Passed: a click under the overlay reached the button |
+| Focus and stacking | Passed: focus unchanged; stayed above a window raised later |
+| Full screen draw and upload of two rectangles, 50 runs | Median 22 ms, p95 37 ms (budget 35 ms: missed), max 63 ms; up to 148 ms in an earlier run under load |
+| `ñ á é í ó ú ü ¿ ¡` through XTEST, `us` layout | Exact, 9 spare key codes assigned |
+| Same with `latam` | Exact, 6 assigned; also exact with all 9 reassigned |
+
+Every typing run sent 360 characters into a GTK 3 entry, and all were exact, including
+with no delay after remapping or between keys. The test restored the first two levels
+of the key map. Code: `x11rb` 0.14.0 and `cairo-rs` 0.22.11. Screen reading on Xvfb
+needed `xfwm4 --vblank=off`.
+
+### Accessibility
+
+Desktop accessibility was on in the private session, and for Sideboard and Claude
+Desktop `org.a11y.Status IsEnabled` was also set to true. With accessibility off,
+Chrome did not appear on the bus, with or without the flag. Times are Python
+`libatspi`, 5 scans, cache cleared on the application object. Clickable means a
+visible button, link, entry or similar.
+
+| App | Nodes / clickable | Node by node, median | Coordinates |
+| --- | --- | --- | --- |
+| Chrome 159, no flag | 2 / 0 | 2 ms | Nothing to click |
+| Chrome 159, flag | 255 / 47 | 168 ms; Collection 2 ms, 6 ms with positions | 30 of 30 page buttons clicked; an earlier run that waited 150 ms per click counted 15 |
+| Sideboard debug build `7accef6` | 54 / 7 | 158 to 177 ms; no Collection | "Export" click opened its menu |
+| Claude Desktop, login screen, no flag | 2 / 0 | 1 ms | Nothing to click |
+| Claude Desktop, login screen, flag | 38 / 5 | 24 ms; Collection 1 ms with positions | "Menu" click opened the menu |
+| Zed 1.33.0, software rendering | Not on the bus | None | Use the grid |
+| Spotify (snap) | UNVERIFIED | None | The snap forces its own `HOME`, so it cannot be isolated |
+
+- Window coordinates plus the X11 window origin were correct in all click tests, with
+  client-side shadows included in the origin.
+- Sideboard reports an empty application name, so Dilo must match applications by
+  process ID.
+- The logged-in Claude Desktop interface and Zed on the real GPU are UNVERIFIED.
+
+### Capture devices
+
+`arecord -l` and `wpctl status` show one capture device: the internal 92HD91BXX analog
+input (card 0, device 0). The C-Media headset is unplugged. Nothing was recorded, so
+16 kHz delivery and device switching are UNVERIFIED.
+
+### Dependency audit
+
+A temporary crate with the versions of section 4 locked 303 packages. `cargo-audit`
+0.23.0 and `cargo-deny` 0.22.3 found no vulnerability.
+
+- Three "unmaintained" warnings: `zvariant`, `zvariant_derive` and `zbus_names`
+  (RUSTSEC-2026-0370 to 0372). They come through `atspi` 0.30.0, the newest release.
+  They were merged into `zbus` 6, so watch for an `atspi` update.
+- `zbus` is built twice (5 for `atspi`, 6 for `ksni`).
+- `cargo deny check` passes when the allowed licenses are MIT, Apache-2.0,
+  Apache-2.0 WITH LLVM-exception, BSD-3-Clause, ISC, Unicode-3.0, Unlicense and MIT-0.
+
+### Still needs the real Xfce session
+
+- Login, both monitors, sound, the status icon area and that GNOME still works.
+- Overlay and clicks on both monitors with the real GPU and compositor settings.
+- AT-SPI for the everyday apps, including Ptyxis, logged-in Claude Desktop, Spotify
+  and Zed.
+- Typing in each real app and in herdr, Claude Code and dani; delete-word and tab keys.
+- Both microphones, switching between them and 16 kHz capture.
+- Wake word and command accuracy with your voice.
