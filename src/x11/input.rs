@@ -269,13 +269,15 @@ impl<'a> Input<'a> {
         let chars: Vec<char> = text.chars().map(sanitize_char).collect();
 
         for batch in chars.chunks(TYPE_BATCH_SIZE) {
-            if !generation.is_current(expected_generation)
-                || current_active(self.x11) != expected_window
-            {
+            if !generation.is_current(expected_generation) {
                 return Ok(false);
             }
             for &ch in batch {
-                if !generation.is_current(expected_generation) {
+                // Checked for every character, so a focus change stops typing
+                // before the next key rather than after the rest of the batch.
+                if !generation.is_current(expected_generation)
+                    || !window_focused(self.x11, expected_window)
+                {
                     let _ = self.x11.conn.flush();
                     return Ok(false);
                 }
@@ -334,6 +336,48 @@ fn sanitize_char(ch: char) -> char {
 
 fn current_active(x11: &X11) -> Window {
     active_window(&x11.conn, x11.root).unwrap_or(x11.root)
+}
+
+/// Whether `expected` still has keyboard focus. The active-window property and the X
+/// input focus can update in either order when the user switches windows; checking
+/// both stops typing at the first sign of a change. Focus must be on the expected
+/// window or a child window (GTK focuses an input window inside its toplevel); root,
+/// PointerRoot, None or another window all mean focus moved away.
+fn window_focused(x11: &X11, expected: Window) -> bool {
+    if current_active(x11) != expected {
+        return false;
+    }
+    let Ok(cookie) = x11.conn.get_input_focus() else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    let focus = reply.focus;
+    focus == expected || is_ancestor(x11, expected, focus)
+}
+
+/// Whether `ancestor` is `window` or one of its X parents.
+fn is_ancestor(x11: &X11, ancestor: Window, mut window: Window) -> bool {
+    for _ in 0..32 {
+        if window == ancestor {
+            return true;
+        }
+        if window == 0 || window == x11.root {
+            return false;
+        }
+        let Ok(cookie) = x11.conn.query_tree(window) else {
+            return false;
+        };
+        let Ok(tree) = cookie.reply() else {
+            return false;
+        };
+        if tree.parent == window {
+            return false;
+        }
+        window = tree.parent;
+    }
+    false
 }
 
 fn named_keysym(name: &str) -> Option<u32> {

@@ -13,7 +13,7 @@
 //! [apps]
 //! navegador = "google-chrome" # Chrome always gets --force-renderer-accessibility
 //!
-//! [keys."org.gnome.Ptyxis"]   # window class, or "default"
+//! [keys."ptyxis"]   # window class, or "default"
 //! delete_word = "ctrl+w"
 //! next_tab = "ctrl+Page_Down"
 //! previous_tab = "ctrl+Page_Up"
@@ -128,6 +128,8 @@ pub struct Config {
     /// By lowercase window class; see [`Config::keys_for`].
     keys: BTreeMap<String, KeyMap>,
     default_keys: KeyMap,
+    /// Defaults for terminal window classes, which differ from desktop apps.
+    terminal_keys: KeyMap,
 }
 
 fn chord(ctrl: bool, shift: bool, key: &str) -> Chord {
@@ -197,10 +199,6 @@ impl Default for Config {
             close_tab: chord(true, true, "w"),
             ..default_keys.clone()
         };
-        let keys = ["ptyxis", "org.gnome.ptyxis", "xfce4-terminal"]
-            .into_iter()
-            .map(|class| (class.to_owned(), terminal.clone()))
-            .collect();
         Self {
             listening_timeout: Duration::from_secs(10),
             min_confidence: 0.6,
@@ -209,8 +207,9 @@ impl Default for Config {
             microphone: None,
             wake_word: true,
             apps,
-            keys,
+            keys: BTreeMap::new(),
             default_keys,
+            terminal_keys: terminal,
         }
     }
 }
@@ -353,11 +352,18 @@ impl Config {
         (config, errors.0)
     }
 
-    /// The key map for a window class, compared without case.
+    /// The key map for a window class, compared without case. A terminal class
+    /// without its own entry starts from the terminal defaults (Ctrl+W and
+    /// Ctrl+Shift+W), not from the desktop defaults.
     pub fn keys_for(&self, window_class: &str) -> &KeyMap {
-        self.keys
-            .get(&window_class.to_lowercase())
-            .unwrap_or(&self.default_keys)
+        if let Some(map) = self.keys.get(&window_class.to_lowercase()) {
+            return map;
+        }
+        if crate::core::is_terminal_class(window_class) {
+            &self.terminal_keys
+        } else {
+            &self.default_keys
+        }
     }
 
     fn parse_apps(&mut self, value: &Value, errors: &mut Errors) {
@@ -402,10 +408,13 @@ impl Config {
                 continue;
             };
             let key = class.to_lowercase();
-            let mut map = match self.keys.get(&key) {
+            let base = match self.keys.get(&key) {
                 Some(map) if class != "default" => map.clone(),
+                _ if class == "default" => self.default_keys.clone(),
+                _ if crate::core::is_terminal_class(class) => self.terminal_keys.clone(),
                 _ => self.default_keys.clone(),
             };
+            let mut map = base.clone();
             for (action, value) in entries {
                 let setting = format!("keys.{class}.{action}");
                 let slot = match action.as_str() {
@@ -426,7 +435,7 @@ impl Config {
             }
             if class == "default" {
                 self.default_keys = map;
-            } else {
+            } else if map != base {
                 self.keys.insert(key, map);
             }
         }

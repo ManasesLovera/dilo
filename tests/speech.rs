@@ -12,7 +12,7 @@ use dilo::{
     command::{self, Command, Lang, Preference},
     config::Config,
     core::{Generation, State},
-    messages::{SttEvent, SttRequest},
+    messages::{Spoken, SttEvent, SttRequest},
     stt::{self, Listener, SpeechEngine, vosk},
     vad::Vad,
 };
@@ -256,7 +256,21 @@ fn free_text() {
         return;
     };
     let events = rig.say("escribe buenos días", Lang::Es);
-    assert_eq!(commands(&events, Lang::Es), [click("escribe buenos días")]);
+    assert_eq!(
+        commands(&events, Lang::Es),
+        [Command::Type(Spoken("buenos días".into()))]
+    );
+    // The English command word is recognized per language and never typed.
+    let events = rig.say("type see you tomorrow", Lang::En);
+    assert_eq!(
+        commands(&events, Lang::En),
+        [Command::Type(Spoken("see you tomorrow".into()))]
+    );
+    let events = rig.say("type the quick brown fox", Lang::En);
+    assert_eq!(
+        commands(&events, Lang::En),
+        [Command::Type(Spoken("the quick brown fox".into()))]
+    );
 
     let model = vosk::model_dir(Lang::En).unwrap();
     let mut engine = vosk::Decoder::start(Lang::En, &model).unwrap();

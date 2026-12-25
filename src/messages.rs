@@ -116,12 +116,18 @@ pub struct ActiveWindowInfo {
 pub enum Notice {
     /// Terminals have no labels; typing and keys still work.
     Terminal,
+    /// Herdr appears to run in the terminal, but Dilo cannot tell which tab safely.
+    HerdrUncertain,
+    /// A herdr tab command failed or timed out.
+    HerdrFailed,
 }
 
 impl Notice {
     pub fn text(self) -> &'static str {
         match self {
             Self::Terminal => "Terminal: no labels here; use typing and keys",
+            Self::HerdrUncertain => "herdr tab: not sure which tab; nothing done",
+            Self::HerdrFailed => "herdr tab: command failed",
         }
     }
 }
@@ -147,6 +153,12 @@ pub enum X11Event {
         id: CommandId,
         generation: u64,
         tab: Tab,
+    },
+    /// The terminal could be herdr's, so the tab action was skipped instead.
+    Notice {
+        id: CommandId,
+        generation: u64,
+        notice: Notice,
     },
     /// The X server confirmed a request. For metrics; the core ignores it.
     Done {
@@ -213,6 +225,12 @@ pub enum IoEvent {
         generation: u64,
         text: Option<Spoken>,
     },
+    /// Answer to [`IoRequest::HerdrTab`].
+    HerdrDone {
+        id: CommandId,
+        generation: u64,
+        ok: bool,
+    },
     /// A command from `dilo cmd`.
     Typed { id: CommandId, text: Spoken },
     /// Open the typed-command box, requested by `dilo box`.
@@ -271,7 +289,7 @@ pub enum IoRequest {
 pub enum Outcome {
     Labels { count: usize },
     Grid { count: usize },
-    Notice,
+    Notice(Notice),
     Zoomed { count: usize },
     Clicked,
     Executed(&'static str),
@@ -286,7 +304,9 @@ impl Outcome {
         match self {
             Self::Labels { count } => format!("labels: {count}"),
             Self::Grid { count } => format!("grid: {count}"),
-            Self::Notice => "notice: terminal".into(),
+            Self::Notice(Notice::Terminal) => "notice: terminal".into(),
+            Self::Notice(Notice::HerdrUncertain) => "notice: herdr uncertain".into(),
+            Self::Notice(Notice::HerdrFailed) => "notice: herdr failed".into(),
             Self::Zoomed { count } => format!("zoomed: {count}"),
             Self::Clicked => "clicked".into(),
             Self::Executed(kind) => format!("{kind}: ok"),
@@ -347,5 +367,10 @@ pub enum Action {
     Cancelled {
         id: CommandId,
         reason: Rejection,
+    },
+    /// Work that did not go through the X11 thread finished with this outcome.
+    Finished {
+        id: CommandId,
+        outcome: Outcome,
     },
 }

@@ -9,10 +9,11 @@ dictation and is designed to work hands-free.
 Dilo is not an AI agent. No language model decides what to do: commands are matched
 against a fixed list.
 
-> **Status: early development.** M1 typed commands and M2 local voice commands
-> (Spanish and English, wake word and Super+Space) work end to end. Dictation and
-> browser integration are still in progress. See [PLAN.md](PLAN.md) for the design,
-> milestones and open decisions.
+> **Status: early development.** M1 typed commands, M2 local voice commands
+> (Spanish and English, wake word and Super+Space) and M3 keys, typing, tabs and
+> herdr tab control work end to end in tests. Dictation and browser integration
+> are still in progress. See [PLAN.md](PLAN.md) for the design, milestones and
+> open decisions.
 
 ## Planned commands
 
@@ -73,6 +74,37 @@ sideboard = "/opt/sideboard/sideboard"
 terminal = ["ptyxis", "--new-window"]
 ```
 
+## Keys, typing and tabs
+
+`escribe` and `type` use a second, unrestricted local Vosk pass on the same
+utterance, offline, and never type the command word. Line breaks in text become
+spaces; Dilo never presses Enter by itself. Typing stops if the active window
+changes or on `para` or `stop`.
+
+`borra` and `delete` remove one word with Ctrl+Backspace in desktop apps and Ctrl+W
+in terminals. Tab commands use Ctrl+Page_Down, Ctrl+Page_Up and Ctrl+W in desktop
+apps; Ctrl+Shift+W closes a terminal tab. Terminals are detected by window class.
+Keys can be overridden per app in `$XDG_CONFIG_HOME/dilo/config.toml`:
+
+```toml
+[keys."ptyxis"]
+delete_word = "ctrl+w"
+next_tab = "ctrl+Page_Down"
+previous_tab = "ctrl+Page_Up"
+close_tab = "ctrl+shift+w"
+```
+
+`cierra pestaña` and `close tab` run at once without confirmation. When the active
+terminal runs herdr, tab commands control herdr's own tabs through `herdr tab`
+(`list`, `focus` and `close`), staying inside the focused tab's workspace and
+wrapping around. Dilo ties herdr to the active terminal window through its
+`_NET_WM_PID` process tree and requires exactly one herdr TUI process. Ptyxis
+shares one process and one `ptyxis-agent` across all windows and tabs, so Dilo
+cannot tie a herdr tab to the active Ptyxis window; while herdr is present in a
+Ptyxis process, tab commands show an uncertain notice, press no keys and close
+nothing. The same safe notice is used for other shared-terminal processes, or
+when herdr fails or times out.
+
 ### Chrome accessibility flag
 
 Chrome exposes no clickable elements to AT-SPI unless it is started with `--force-renderer-accessibility`. Dilo's built-in `chrome` and `navegador` app aliases include that flag, and Dilo adds it when launching any Chrome binary through an app alias (`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser` or `chrome`) unless it is already present. This is Dilo's own launcher: no system file is edited. If you start Chrome outside Dilo with your own user-level launcher, add the same flag there.
@@ -95,7 +127,9 @@ These are design requirements for the first version:
 - Audio goes to the cloud only after activation, never continuously.
 - Audio is not saved by default.
 - Dilo never presses Enter by itself after typing or dictation.
-- Destructive actions, such as closing a window, need confirmation.
+- Closing a tab with `cierra pestaña` or `close tab` runs at once without
+  confirmation; other destructive actions, such as closing a window, need
+  confirmation.
 
 ## Chrome extension
 
