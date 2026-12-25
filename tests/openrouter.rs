@@ -443,6 +443,28 @@ async fn backup_on_5xx() {
 }
 
 #[tokio::test]
+async fn client_400_does_not_try_backup() {
+    let server = FakeServer::start(vec![
+        FakeReply::json(400, r#"{"error":"bad request"}"#),
+        FakeReply::ok_text("should not be called", 0.3, 0.000_009),
+    ])
+    .await;
+    let dir = TempDir::new("400");
+    let client = OpenRouterClient::new(
+        ApiKey::new(DUMMY_KEY).unwrap(),
+        test_config(server.base_url.clone(), dir.usage_path()),
+    )
+    .unwrap();
+
+    let err = client
+        .transcribe_audio(&voiced_audio(300))
+        .await
+        .unwrap_err();
+    assert_eq!(err, OpenRouterError::HttpError { status: 400 });
+    assert_eq!(server.recorded().len(), 1);
+}
+
+#[tokio::test]
 async fn backup_on_malformed_reply() {
     let server = FakeServer::start(vec![
         FakeReply::json(200, "not valid json"),

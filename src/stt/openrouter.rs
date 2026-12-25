@@ -188,16 +188,14 @@ pub enum OpenRouterError {
 impl OpenRouterError {
     /// Whether a failure on the primary model should trigger the backup model.
     fn should_try_backup(&self) -> bool {
-        match self {
-            Self::Timeout | Self::RateLimited | Self::ServerError { .. } => true,
-            Self::MalformedResponse => true,
-            Self::HttpError { status } => !matches!(*status, 401 | 403),
-            Self::MissingKey
-            | Self::DailyCapExceeded { .. }
-            | Self::NoNetwork
-            | Self::NoSpeech
-            | Self::LedgerError(_) => false,
-        }
+        matches!(
+            self,
+            Self::Timeout
+                | Self::RateLimited
+                | Self::ServerError { .. }
+                | Self::MalformedResponse
+                | Self::HttpError { status: 408 | 425 }
+        )
     }
 
     /// Whether the provider definitely did not bill the request, so the pre-flight
@@ -359,6 +357,40 @@ impl SpendLedger {
         })
     }
 
+    async fn reserve_async(
+        &self,
+        day: String,
+        seconds: f64,
+        estimated_usd: f64,
+        cap_usd: f64,
+    ) -> Result<Reservation, OpenRouterError> {
+        let ledger = self.clone();
+        tokio::task::spawn_blocking(move || ledger.reserve(&day, seconds, estimated_usd, cap_usd))
+            .await
+            .map_err(|_| OpenRouterError::LedgerError("ledger task failed".to_owned()))?
+    }
+
+    async fn reconcile_async(
+        &self,
+        reservation: Reservation,
+        actual_seconds: Option<f64>,
+        actual_cost_usd: Option<f64>,
+    ) -> Result<(), OpenRouterError> {
+        let ledger = self.clone();
+        tokio::task::spawn_blocking(move || {
+            ledger.reconcile(&reservation, actual_seconds, actual_cost_usd)
+        })
+        .await
+        .map_err(|_| OpenRouterError::LedgerError("ledger task failed".to_owned()))?
+    }
+
+    async fn release_async(&self, reservation: Reservation) -> Result<(), OpenRouterError> {
+        let ledger = self.clone();
+        tokio::task::spawn_blocking(move || ledger.release(&reservation))
+            .await
+            .map_err(|_| OpenRouterError::LedgerError("ledger task failed".to_owned()))?
+    }
+
     fn get_day(&self, day: &str) -> Result<DailyUsage, OpenRouterError> {
         self.with_lock(|ledger| Ok((ledger.days.get(day).cloned().unwrap_or_default(), false)))
     }
@@ -382,8 +414,7 @@ fn acquire_lock(lock_path: &Path) -> Result<LockGuard, OpenRouterError> {
         {
             Ok(_) => return Ok(LockGuard(lock_path.to_owned())),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if is_stale_lock(lock_path) {
-                    let _ = fs::remove_file(lock_path);
+                if try_reap_stale_lock(lock_path) {
                     continue;
                 }
                 if Instant::now() >= deadline {
@@ -403,12 +434,27 @@ fn acquire_lock(lock_path: &Path) -> Result<LockGuard, OpenRouterError> {
     }
 }
 
-fn is_stale_lock(lock_path: &Path) -> bool {
-    fs::metadata(lock_path)
+/// Claims a stale lock file atomically via `rename` before removing it so two
+/// concurrent waiters cannot both unlink a freshly recreated lock.
+fn try_reap_stale_lock(lock_path: &Path) -> bool {
+    let is_stale = fs::metadata(lock_path)
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-        .is_some_and(|age| age > STALE_LOCK_AGE)
+        .is_some_and(|age| age > STALE_LOCK_AGE);
+    if !is_stale {
+        return false;
+    }
+
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut stale_name = lock_path.as_os_str().to_owned();
+    stale_name.push(format!(".stale.{}.{}", std::process::id(), seq));
+    let stale_path = PathBuf::from(stale_name);
+    if fs::rename(lock_path, &stale_path).is_ok() {
+        let _ = fs::remove_file(&stale_path);
+        return true;
+    }
+    false
 }
 
 fn create_dir_private(dir: &Path) -> Result<(), OpenRouterError> {
@@ -685,12 +731,15 @@ impl OpenRouterClient {
         estimated_cost_usd: f64,
     ) -> Result<String, OpenRouterError> {
         let day = utc_today();
-        let reservation = self.ledger.reserve(
-            &day,
-            audio_seconds,
-            estimated_cost_usd,
-            self.config.daily_cap_usd,
-        )?;
+        let reservation = self
+            .ledger
+            .reserve_async(
+                day,
+                audio_seconds,
+                estimated_cost_usd,
+                self.config.daily_cap_usd,
+            )
+            .await?;
 
         let provider = self.config.prefer_groq.then_some(ProviderPrefs {
             order: ["groq"],
@@ -719,7 +768,7 @@ impl OpenRouterClient {
             Err(err) => {
                 let mapped = map_reqwest_error(err);
                 if mapped.is_definitely_unbilled() {
-                    let _ = self.ledger.release(&reservation);
+                    let _ = self.ledger.release_async(reservation).await;
                 }
                 return Err(mapped);
             }
@@ -731,7 +780,7 @@ impl OpenRouterClient {
             let _ = response.bytes().await;
             let mapped = map_status_error(status);
             if mapped.is_definitely_unbilled() {
-                let _ = self.ledger.release(&reservation);
+                let _ = self.ledger.release_async(reservation).await;
             }
             return Err(mapped);
         }
@@ -747,7 +796,8 @@ impl OpenRouterClient {
         if (actual_seconds.is_some() || actual_cost.is_some())
             && let Err(err) = self
                 .ledger
-                .reconcile(&reservation, actual_seconds, actual_cost)
+                .reconcile_async(reservation, actual_seconds, actual_cost)
+                .await
         {
             tracing::warn!(engine = ENGINE_NAME, error = %err, "failed to reconcile usage ledger");
         }
