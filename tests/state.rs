@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use dilo::{
-    command::{Recognition, Tab},
+    command::{Lang, Recognition, Tab},
     config::Config,
     core::{Core, Generation, State},
     labels::{Label, Rect, Target},
@@ -54,6 +54,7 @@ impl Rig {
             candidates: vec![Recognition {
                 text: Spoken(text.into()),
                 confidence: 1.0,
+                lang: Lang::Es,
                 engine: "test",
             }],
             times: SpeechTimes {
@@ -517,4 +518,84 @@ fn debug_output_hides_what_was_said() {
     let actions = rig.typed("escribe secreto");
     assert_eq!(inputs(&actions).len(), 1);
     assert!(!format!("{actions:?}").contains("secreto"));
+}
+
+/// What both models heard.
+fn disagree(rig: &mut Rig, es: &str, en: &str) -> Vec<Action> {
+    let heard = |text: &str, lang| Recognition {
+        text: Spoken(text.into()),
+        confidence: 1.0,
+        lang,
+        engine: "test",
+    };
+    let now = rig.now;
+    let generation = rig.generation.current();
+    rig.send(Event::Stt(SttEvent::Heard {
+        id: CommandId::next(),
+        generation,
+        candidates: vec![heard(es, Lang::Es), heard(en, Lang::En)],
+        times: SpeechTimes {
+            speech_end: now,
+            silence_confirmed: now,
+            stt_done: now,
+        },
+    }))
+}
+
+fn kind(actions: &[Action]) -> Option<&'static str> {
+    actions.iter().find_map(|action| match action {
+        Action::Parsed { kind, .. } => Some(*kind),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_last_unambiguous_language_settles_conflicts() {
+    let mut rig = Rig::new();
+    rig.wake();
+    // Spanish is the primary language.
+    assert_eq!(
+        kind(&disagree(&mut rig, "sube", "next tab")),
+        Some("scroll")
+    );
+    disagree(&mut rig, "[unk]", "delete");
+    assert_eq!(kind(&disagree(&mut rig, "sube", "next tab")), Some("tab"));
+    // That conflict was not proof of English, and this is of Spanish.
+    disagree(&mut rig, "borra", "[unk]");
+    assert_eq!(
+        kind(&disagree(&mut rig, "sube", "next tab")),
+        Some("scroll")
+    );
+}
+
+#[test]
+fn the_language_that_showed_the_labels_settles_numbers() {
+    let labels = [label(1, Target::Zoom { level: 0 }), label(2, Target::Point)];
+    let clicked = |actions: &[Action]| !inputs(actions).is_empty();
+    let mut rig = Rig::new();
+    // "etiquetas": Spanish, also after zooming into a grid cell.
+    rig.show(&labels);
+    let zoom = disagree(&mut rig, "clic uno", "click two");
+    let (generation, scan) = scan_of(&zoom);
+    rig.scanned(generation, scan, &labels);
+    assert!(clicked(&disagree(&mut rig, "clic dos", "click one")));
+
+    // "labels": English, although Spanish was the last unambiguous language.
+    let (generation, scan) = scan_of(&rig.typed("labels"));
+    rig.scanned(generation, scan, &labels);
+    assert!(clicked(&disagree(&mut rig, "clic uno", "click two")));
+
+    // A number that is not on screen is no reason to run the other one.
+    rig.show(&labels);
+    let actions = disagree(&mut rig, "clic nueve", "click two");
+    assert!(matches!(
+        actions[..],
+        [
+            Action::Parsed { .. },
+            Action::Rejected {
+                reason: Rejection::UnknownLabel,
+                ..
+            }
+        ]
+    ));
 }

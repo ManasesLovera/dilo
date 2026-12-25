@@ -175,40 +175,83 @@ pub struct Recognition {
     pub text: Spoken,
     /// From 0 to 1.
     pub confidence: f32,
+    /// The language of the model.
+    pub lang: Lang,
     pub engine: &'static str,
 }
 
-/// Chooses the command among what the models heard, with the index of its source.
+/// Which model to believe when both heard a different command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preference {
+    /// Language of the command that showed the current labels or grid.
+    pub labels: Option<Lang>,
+    /// Language of the last unambiguous command, see [`Choice::unambiguous`].
+    pub last: Option<Lang>,
+    pub primary: Lang,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub command: Command,
+    /// The candidate it came from.
+    pub index: usize,
+    /// Only one candidate matched a command, so its language is the one spoken.
+    pub unambiguous: bool,
+}
+
+/// Chooses the command among what the models heard.
 ///
-/// Candidates under `min_confidence` are ignored. "Stop" always wins, since cancelling
-/// is safe. Otherwise all the commands found must do the same thing: confidence cannot
-/// be compared between models, so if they differ nothing runs.
+/// Candidates under `min_confidence` are ignored. Above it, confidence is not compared
+/// between different commands, because each model has its own scale:
+///
+/// 1. "Stop" always wins, since cancelling is safe.
+/// 2. If only one candidate is a whole command, or all do the same, it runs.
+/// 3. Between numbers, the language that showed the labels wins.
+/// 4. Otherwise a fixed command beats free text, then the language of the last
+///    unambiguous command wins, then the primary one.
 pub fn resolve(
     candidates: &[Recognition],
     apps: &Apps,
     min_confidence: f32,
-) -> Option<(Command, usize)> {
-    let mut chosen: Option<(Command, usize)> = None;
-    let mut conflict = false;
-    for (index, candidate) in candidates.iter().enumerate() {
-        if candidate.confidence.is_nan() || candidate.confidence < min_confidence {
-            continue;
+    preference: Preference,
+) -> Option<Choice> {
+    let mut found: Vec<(Command, usize)> = candidates
+        .iter()
+        .enumerate()
+        // Also false for NaN.
+        .filter(|(_, candidate)| candidate.confidence >= min_confidence)
+        .filter_map(|(index, candidate)| Some((parse(&candidate.text.0, apps)?, index)))
+        .collect();
+    let unambiguous = found.len() == 1;
+    let is_number = |(command, _): &(Command, usize)| matches!(command, Command::Click(_));
+    let is_text = |(command, _): &(Command, usize)| matches!(command, Command::Type(_));
+
+    let position = if let Some(stop) = found.iter().position(|(c, _)| *c == Command::Stop) {
+        stop
+    } else {
+        let numbers = found.iter().all(is_number);
+        if !found.iter().all(is_text) {
+            found.retain(|item| !is_text(item));
         }
-        let Some(command) = parse(&candidate.text.0, apps) else {
-            continue;
-        };
-        if command == Command::Stop {
-            return Some((command, index));
+        let (first, _) = found.first()?;
+        if found.iter().all(|(command, _)| command.same_action(first)) {
+            let confidence = |i: &usize| candidates[found[*i].1].confidence;
+            (0..found.len()).max_by(|a, b| confidence(a).total_cmp(&confidence(b)))?
+        } else {
+            [
+                preference.labels.filter(|_| numbers),
+                preference.last,
+                Some(preference.primary),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(|lang| found.iter().position(|(_, i)| candidates[*i].lang == lang))?
         }
-        match &chosen {
-            None => chosen = Some((command, index)),
-            Some((first, best)) if first.same_action(&command) => {
-                if candidate.confidence > candidates[*best].confidence {
-                    chosen = Some((command, index));
-                }
-            }
-            Some(_) => conflict = true,
-        }
-    }
-    if conflict { None } else { chosen }
+    };
+    let (command, index) = found.swap_remove(position);
+    Some(Choice {
+        command,
+        index,
+        unambiguous,
+    })
 }

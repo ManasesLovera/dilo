@@ -1,11 +1,28 @@
-//! The speech engine interface.
+//! The speech engine interface and the listener that turns audio into commands.
 
 pub mod openrouter;
 pub mod vosk;
 
-use std::{error::Error, fmt, future::Future, pin::Pin, time::Duration};
+use std::{
+    collections::VecDeque,
+    error::Error,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::mpsc::{Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
 
-use crate::messages::Spoken;
+use self::vosk::{Decoder, WAKE, Word};
+use crate::{
+    audio::{FRAME_SAMPLES, FRAME_TIME, Frame, Reader, Samples, Status},
+    command::{self, Apps, Command, Lang, Recognition},
+    config::Config,
+    core::{Generation, State},
+    messages::{SpeechTimes, Spoken, SttEvent, SttRequest},
+    metrics::CommandId,
+    vad::Vad,
+};
 
 /// Sample rate of all audio passed between threads: 16 kHz, mono, `i16`.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -47,4 +64,371 @@ pub trait SpeechEngine: Send {
     /// Network engines must be abortable by dropping the future. Local engines may do
     /// their CPU work when polled, so poll them only on the STT thread.
     fn transcribe<'a>(&'a mut self, audio: &'a [i16]) -> Transcription<'a>;
+}
+
+/// Silence both models hear before they are asked for a result; without it the last
+/// sounds of a phrase are lost.
+const TRAILING_SILENCE: Duration = Duration::from_millis(160);
+/// Silence that ends a phrase that may go on, such as "clic treinta" ("y dos").
+const UNFINISHED_SILENCE: Duration = Duration::from_millis(300);
+/// Silence that ends a text to type.
+const TEXT_SILENCE: Duration = Duration::from_millis(500);
+/// Frames with voice in a row that start a phrase, so clicks and knocks do not.
+const ONSET: usize = 2;
+/// Frames kept from before the voice was noticed: 300 ms.
+const LEAD_IN: usize = 15;
+/// A longer phrase is cut, for example with music.
+const LONGEST_PHRASE: Duration = Duration::from_secs(15);
+/// Time without audio after which the microphone counts as lost.
+const LOST: Duration = Duration::from_millis(300);
+
+/// Turns microphone audio into recognized commands. It runs on the STT thread.
+pub struct Listener {
+    es: Decoder,
+    en: Decoder,
+    vad: Vad,
+    generation: Generation,
+    apps: Apps,
+    min_confidence: f32,
+    end_silence: Duration,
+    state: State,
+    labels: Vec<u32>,
+    stream: u64,
+    lead_in: VecDeque<Samples>,
+    /// Frames with voice in a row.
+    onset: usize,
+    phrase: Option<Phrase>,
+}
+
+/// Speech in progress.
+struct Phrase {
+    generation: u64,
+    /// Everything the models heard, to decode parts of it again.
+    audio: Vec<i16>,
+    speech_end: Instant,
+    silence: Duration,
+    /// What it says, once there was enough silence. More voice makes it obsolete.
+    heard: Option<Heard>,
+}
+
+struct Heard {
+    /// The wake word came first. It is not in the words below.
+    wake: bool,
+    es: Vec<Word>,
+    en: Vec<Word>,
+    /// Where in the audio the command starts for the English model.
+    en_start: usize,
+    /// The silence that ends the phrase, given these words.
+    needed: Duration,
+}
+
+impl Listener {
+    /// Loads both models, which takes about a second.
+    pub fn new(config: &Config, generation: Generation) -> Result<Self, SttError> {
+        let start = |lang| {
+            let dir = vosk::model_dir(lang).ok_or_else(|| SttError("HOME is not set".into()))?;
+            Decoder::start(lang, &dir)
+        };
+        let mut listener = Self {
+            es: start(Lang::Es)?,
+            en: start(Lang::En)?,
+            vad: Vad::default(),
+            generation,
+            apps: config.apps.clone(),
+            min_confidence: config.min_confidence,
+            end_silence: config.end_silence,
+            state: State::Idle,
+            labels: Vec::new(),
+            stream: 0,
+            lead_in: VecDeque::with_capacity(LEAD_IN),
+            onset: 0,
+            phrase: None,
+        };
+        listener.update_grammar()?;
+        // Answers once loaded.
+        listener.es.finish()?.wait()?;
+        listener.en.finish()?.wait()?;
+        Ok(listener)
+    }
+
+    /// Applies a request from the core.
+    pub fn request(&mut self, request: SttRequest) -> Result<Vec<SttEvent>, SttError> {
+        match request {
+            SttRequest::SetState(state) if state != self.state => {
+                self.state = state;
+                self.update_grammar()?;
+            }
+            SttRequest::SetLabels(labels) if labels != self.labels => {
+                self.labels = labels;
+                self.update_grammar()?;
+            }
+            SttRequest::SetState(_) | SttRequest::SetLabels(_) => {}
+            // Cloud dictation is not implemented yet, so the core must not wait for it.
+            SttRequest::StartDictation { generation } => {
+                return Ok(vec![SttEvent::DictationFailed { generation }]);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Handles the next 20 ms. `device` names the microphone when the stream changes.
+    pub fn push(
+        &mut self,
+        frame: &Frame,
+        device: impl FnOnce() -> String,
+    ) -> Result<Vec<SttEvent>, SttError> {
+        let mut events = Vec::new();
+        if frame.stream != self.stream {
+            events = self.interrupt()?;
+            self.stream = frame.stream;
+            self.vad.switch(&device());
+        }
+        let voice = self.vad.is_voice(&frame.samples);
+        let Some(phrase) = &mut self.phrase else {
+            if self.lead_in.len() == LEAD_IN {
+                self.lead_in.pop_front();
+            }
+            self.lead_in.push_back(frame.samples);
+            self.onset = if voice { self.onset + 1 } else { 0 };
+            if self.onset >= ONSET {
+                self.onset = 0;
+                let mut audio = Vec::with_capacity(SAMPLE_RATE as usize * 4);
+                for samples in &self.lead_in {
+                    audio.extend_from_slice(samples);
+                    feed(&self.es, &self.en, self.state, samples)?;
+                }
+                self.lead_in.clear();
+                self.phrase = Some(Phrase {
+                    generation: self.generation.current(),
+                    audio,
+                    speech_end: frame.end,
+                    silence: Duration::ZERO,
+                    heard: None,
+                });
+                events.push(SttEvent::SpeechStarted);
+            }
+            return Ok(events);
+        };
+
+        phrase.audio.extend_from_slice(&frame.samples);
+        if voice {
+            phrase.speech_end = frame.end;
+            phrase.silence = Duration::ZERO;
+        } else {
+            phrase.silence += FRAME_TIME;
+        }
+        if voice && phrase.heard.take().is_some() {
+            // It went on after all, so the models need it from the start.
+            feed_all(&self.es, &self.en, self.state, &phrase.audio)?;
+        } else if phrase.heard.is_none() {
+            feed(&self.es, &self.en, self.state, &frame.samples)?;
+        }
+
+        let longest = LONGEST_PHRASE.as_secs() as usize * SAMPLE_RATE as usize;
+        let too_long = phrase.audio.len() >= longest;
+        let silence = phrase.silence;
+        if silence < self.end_silence && !too_long {
+            return Ok(events);
+        }
+        if let Some(mut phrase) = self.phrase.take() {
+            let heard = match phrase.heard.take() {
+                Some(heard) => heard,
+                None => self.hear(&phrase)?,
+            };
+            if silence >= heard.needed || too_long {
+                self.finish(phrase, heard, &mut events)?;
+                events.push(SttEvent::SpeechEnded);
+            } else {
+                phrase.heard = Some(heard);
+                self.phrase = Some(phrase);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Discards the phrase in progress because its audio was cut.
+    pub fn interrupt(&mut self) -> Result<Vec<SttEvent>, SttError> {
+        self.lead_in.clear();
+        self.onset = 0;
+        if self.phrase.take().is_none() {
+            return Ok(Vec::new());
+        }
+        self.es.restart()?;
+        self.en.restart()?;
+        Ok(vec![SttEvent::SpeechEnded])
+    }
+
+    /// Changes what the models listen for. Speech in progress is heard again.
+    fn update_grammar(&mut self) -> Result<(), SttError> {
+        for decoder in [&self.es, &self.en] {
+            let phrases = vosk::grammar(decoder.lang(), &self.apps, &self.labels, self.state);
+            decoder.set_grammar(phrases)?;
+        }
+        if let Some(phrase) = &mut self.phrase {
+            phrase.heard = None;
+            feed_all(&self.es, &self.en, self.state, &phrase.audio)?;
+        }
+        Ok(())
+    }
+
+    /// Asks both models what the phrase says. That also makes them ready for the next.
+    fn hear(&self, phrase: &Phrase) -> Result<Heard, SttError> {
+        let mut silence = phrase.silence;
+        while silence < TRAILING_SILENCE {
+            feed(&self.es, &self.en, self.state, &[0; FRAME_SAMPLES])?;
+            silence += FRAME_TIME;
+        }
+        let (es, en) = (self.es.finish()?, self.en.finish()?);
+        let mut heard = Heard {
+            wake: false,
+            es: es.wait()?,
+            en: en.wait()?,
+            en_start: 0,
+            needed: Duration::ZERO,
+        };
+        if let Some(word) = heard.es.first()
+            && word.text == WAKE
+            && word.confidence >= self.min_confidence
+        {
+            heard.wake = true;
+            heard.en_start = word.end.min(phrase.audio.len());
+            heard.es.remove(0);
+            // The English model does not know the wake word, so it must not hear it.
+            heard.en = match heard.es.is_empty() {
+                true => Vec::new(),
+                false => {
+                    let command = &phrase.audio[heard.en_start..];
+                    self.en.decode(command, false)?.wait()?
+                }
+            };
+        }
+        heard.needed = self.silence_needed(&heard);
+        Ok(heard)
+    }
+
+    /// How long to wait for more speech after these words.
+    fn silence_needed(&self, heard: &Heard) -> Duration {
+        if self.state == State::Idle && !heard.wake {
+            return Duration::ZERO;
+        }
+        let (mut whole, mut number, mut text) = (false, false, false);
+        for (words, lang) in [(&heard.es, Lang::Es), (&heard.en, Lang::En)] {
+            let (phrase, confidence) = vosk::join(words);
+            if words.len() > 1 && words[0].text == vosk::text_verb(lang) {
+                text = true;
+            } else if confidence >= self.min_confidence
+                && let Some(command) = command::parse(&phrase, &self.apps)
+            {
+                match command {
+                    Command::Click(n) if n.may_continue_to(&self.labels) => number = true,
+                    _ => whole = true,
+                }
+            }
+        }
+        match (number, whole, text) {
+            (true, ..) => UNFINISHED_SILENCE,
+            // A fixed command wins over text anyway.
+            (_, true, _) => Duration::ZERO,
+            (_, _, true) => TEXT_SILENCE,
+            // Perhaps only the start of a command.
+            _ => UNFINISHED_SILENCE,
+        }
+    }
+
+    /// Reports a phrase that ended.
+    fn finish(
+        &self,
+        phrase: Phrase,
+        heard: Heard,
+        events: &mut Vec<SttEvent>,
+    ) -> Result<(), SttError> {
+        let silence_confirmed = Instant::now();
+        if heard.wake {
+            events.push(SttEvent::Wake);
+        } else if self.state == State::Idle {
+            return Ok(());
+        }
+        let mut candidates = Vec::new();
+        for (decoder, words, start) in [
+            (&self.es, heard.es, 0),
+            (&self.en, heard.en, heard.en_start),
+        ] {
+            let lang = decoder.lang();
+            let (mut text, mut confidence) = vosk::join(&words);
+            // The grammar cannot hold free text: hear the phrase again without it. The
+            // whole phrase, because cutting it after the verb loses the next word.
+            if let Some(verb) = words.first()
+                && verb.text == vosk::text_verb(lang)
+            {
+                let free = decoder.decode(&phrase.audio[start..], true)?.wait()?;
+                let (rest, rest_confidence) = vosk::join(free.get(1..).unwrap_or_default());
+                text = format!("{} {rest}", verb.text);
+                confidence = verb.confidence.min(rest_confidence);
+            }
+            if !words.is_empty() {
+                candidates.push(Recognition {
+                    text: Spoken(text),
+                    confidence,
+                    lang,
+                    engine: vosk::engine(lang),
+                });
+            }
+        }
+        if !candidates.is_empty() {
+            events.push(SttEvent::Heard {
+                id: CommandId::next(),
+                generation: phrase.generation,
+                candidates,
+                times: SpeechTimes {
+                    speech_end: phrase.speech_end,
+                    silence_confirmed,
+                    stt_done: Instant::now(),
+                },
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Sends audio to the models that need it: while idle, only Spanish has the wake word.
+fn feed(es: &Decoder, en: &Decoder, state: State, samples: &Samples) -> Result<(), SttError> {
+    es.feed(samples)?;
+    if state != State::Idle {
+        en.feed(samples)?;
+    }
+    Ok(())
+}
+
+fn feed_all(es: &Decoder, en: &Decoder, state: State, audio: &[i16]) -> Result<(), SttError> {
+    let (frames, _) = audio.as_chunks();
+    frames
+        .iter()
+        .try_for_each(|samples| feed(es, en, state, samples))
+}
+
+/// The STT thread: listens until `requests` closes or a model fails. `events` must not
+/// block.
+pub fn run(
+    mut listener: Listener,
+    mut audio: Reader,
+    requests: &Receiver<SttRequest>,
+    mut events: impl FnMut(SttEvent),
+) -> Result<(), SttError> {
+    loop {
+        loop {
+            match requests.try_recv() {
+                Ok(request) => listener.request(request)?.into_iter().for_each(&mut events),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        let heard = match audio.recv(LOST) {
+            Some(frame) => listener.push(&frame, || match audio.status() {
+                Status::Capturing(device) | Status::Failed(device, _) => device.id,
+                Status::Waiting => String::new(),
+            })?,
+            None => listener.interrupt()?,
+        };
+        heard.into_iter().for_each(&mut events);
+    }
 }

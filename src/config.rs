@@ -5,6 +5,8 @@
 //! ```toml
 //! listening_timeout_secs = 10
 //! min_confidence = 0.6
+//! end_silence_ms = 160          # silence that ends a command
+//! primary_language = "es"       # or "en"; wins if nothing else decides
 //! microphone = "Headset"      # default: follow the system input
 //!
 //! [apps]
@@ -27,7 +29,7 @@ use std::{
 
 use toml::{Table, Value};
 
-use crate::command::{Apps, fold};
+use crate::command::{Apps, Lang, fold};
 
 /// Modifiers plus one key, such as `ctrl+shift+w`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +115,10 @@ pub struct Config {
     pub listening_timeout: Duration,
     /// Recognitions below this are ignored.
     pub min_confidence: f32,
+    /// Silence that ends a command.
+    pub end_silence: Duration,
+    /// Wins when the two speech models disagree and nothing else decides.
+    pub primary_language: Lang,
     /// `None` follows the system default input.
     pub microphone: Option<String>,
     pub apps: Apps,
@@ -143,6 +149,7 @@ impl Default for Config {
             ("claude", &["claude-desktop"]),
             ("sideboard", &["sideboard"]),
             ("pizarra", &["sideboard"]),
+            ("agentes", &["ptyxis", "--", "herdr"]),
         ]
         .into_iter()
         .map(|(alias, argv)| {
@@ -169,6 +176,8 @@ impl Default for Config {
         Self {
             listening_timeout: Duration::from_secs(10),
             min_confidence: 0.6,
+            end_silence: Duration::from_millis(160),
+            primary_language: Lang::Es,
             microphone: None,
             apps,
             keys,
@@ -250,6 +259,17 @@ impl Config {
                         _ => errors.add(name, "expected a number from 0 to 1"),
                     }
                 }
+                "end_silence_ms" => match value.as_integer() {
+                    Some(millis @ 100..=2000) => {
+                        config.end_silence = Duration::from_millis(millis.unsigned_abs());
+                    }
+                    _ => errors.add(name, "expected a whole number from 100 to 2000"),
+                },
+                "primary_language" => match value.as_str() {
+                    Some("es") => config.primary_language = Lang::Es,
+                    Some("en") => config.primary_language = Lang::En,
+                    _ => errors.add(name, "expected \"es\" or \"en\""),
+                },
                 "microphone" => match value.as_str() {
                     Some(device) if !device.trim().is_empty() => {
                         config.microphone = Some(device.to_owned());

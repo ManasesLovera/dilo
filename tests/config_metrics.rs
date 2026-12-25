@@ -4,6 +4,7 @@ use std::{
 };
 
 use dilo::{
+    command::Lang,
     config::{Chord, Config},
     metrics::{CommandId, Metrics, Stats, Step},
 };
@@ -14,6 +15,8 @@ fn settings_override_defaults() {
         r#"
         listening_timeout_secs = 20
         min_confidence = 1
+        end_silence_ms = 250
+        primary_language = "en"
         microphone = "Headset"
         [apps]
         "Música" = "spotify"
@@ -29,6 +32,8 @@ fn settings_override_defaults() {
     assert_eq!(errors, []);
     assert_eq!(config.listening_timeout, Duration::from_secs(20));
     assert_eq!(config.min_confidence, 1.0);
+    assert_eq!(config.end_silence, Duration::from_millis(250));
+    assert_eq!(config.primary_language, Lang::En);
     assert_eq!(config.microphone.as_deref(), Some("Headset"));
     assert_eq!(config.apps["musica"], ["spotify"]);
     assert_eq!(config.apps["terminal"], ["xterm", "-fg", "white"]);
@@ -51,6 +56,8 @@ fn each_invalid_setting_is_reported_and_keeps_its_default() {
         ("listening_timeout_secs = \"10\"", "listening_timeout_secs"),
         ("min_confidence = 1.5", "min_confidence"),
         ("min_confidence = nan", "min_confidence"),
+        ("end_silence_ms = 20", "end_silence_ms"),
+        ("primary_language = \"fr\"", "primary_language"),
         ("microphone = \"\"", "microphone"),
         ("apps = 1", "apps"),
         ("[apps]\nterminal = []", "apps.terminal"),
