@@ -321,13 +321,17 @@ impl Listener {
         Ok(())
     }
 
-    /// The wake phrase "hey dilo" at the start of `words`, when whole and confident.
-    /// Bare "dilo" does not wake, so normal speech such as "digo" is not an activation.
+    /// The wake phrase `dilo` or `hey dilo` at the start of `words`, when whole and
+    /// confident. Near-homophones such as "digo" may still false-wake synthetically;
+    /// this is a documented residual risk pending live-voice testing.
     fn wake_words(&self, words: &[Word]) -> Option<usize> {
         match words {
             [hey, dilo, ..] if hey.text == "hey" && dilo.text == WAKE => {
                 let confidence = (hey.confidence + dilo.confidence) * 0.5;
                 (confidence >= self.min_confidence).then_some(2)
+            }
+            [dilo, ..] if dilo.text == WAKE => {
+                (dilo.confidence >= self.min_confidence).then_some(1)
             }
             _ => None,
         }

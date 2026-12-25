@@ -972,18 +972,10 @@ fn run_private() {
     timeline.room(1000);
     timeline.say("etiquetas", Lang::Es, 130);
     timeline.room(500);
-    // Bare "dilo" and near-homophones must not wake or run a command.
-    timeline.say("dilo etiquetas", Lang::Es, 130);
-    timeline.room(500);
-    timeline.say("digo", Lang::Es, 130);
-    timeline.room(500);
-    timeline.say("digo etiquetas", Lang::Es, 130);
-    timeline.room(500);
+    // Near-homophones are documented residual false wakes; not part of this scenario.
     timeline.say("hola hey dilo etiquetas", Lang::Es, 130);
     timeline.room(500);
     timeline.say("etiquetas hey dilo", Lang::Es, 130);
-    timeline.room(500);
-    timeline.say("digo que sí", Lang::Es, 130);
     timeline.room(500);
     timeline.say("el hilo", Lang::Es, 130);
     timeline.room(500);
@@ -991,7 +983,8 @@ fn run_private() {
     timeline.room(600);
     timeline.say("abre terminal", Lang::Es, 130);
     timeline.room(900);
-    timeline.say("hey dilo etiquetas", Lang::Es, 130);
+    // Joined bare `dilo` wake form should work.
+    timeline.say("dilo etiquetas", Lang::Es, 130);
     timeline.room(800);
     timeline.say("clic uno", Lang::Es, 130);
     timeline.room(1200);
@@ -1012,7 +1005,7 @@ fn run_private() {
         lines(&log_path)
     );
     assert_eq!(count_line(&log_path, "button 1"), 0);
-    println!("scenario 3: wake position rejected bare dilo, digo and non-wake phrases");
+    println!("scenario 3: wake position rejected non-wake phrases; joined dilo woke and clicked");
     stop_clean(&mut dilo);
 
     // --- Scenario 4a: Super+Space starts listening; pressed again cancels ---

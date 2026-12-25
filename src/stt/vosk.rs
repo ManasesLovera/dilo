@@ -23,11 +23,10 @@ use crate::{
 
 /// The wake word. It is not in the English model's vocabulary.
 pub const WAKE: &str = "dilo";
-/// The wake phrase accepted while idle. Both words must come first after silence;
-/// bare `dilo` and `dilo <command>` no longer wake (user decision, 2026-12-25).
+/// The two-word wake phrase accepted while idle alongside bare `dilo`.
 pub const HEY_WAKE: &str = "hey dilo";
-/// Wake phrases accepted while idle.
-pub const WAKE_FORMS: [&str; 1] = [HEY_WAKE];
+/// Wake phrases accepted while idle: `dilo` and `hey dilo`.
+pub const WAKE_FORMS: [&str; 2] = [HEY_WAKE, WAKE];
 
 /// Stands for any speech outside the grammar.
 const UNKNOWN: &str = "[unk]";
