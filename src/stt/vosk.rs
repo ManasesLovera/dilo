@@ -73,8 +73,8 @@ const ENGLISH: &[&str] = &[
 
 /// The phrases one model listens for. `labels` are the numbers on screen.
 ///
-/// Every command also appears joined to the wake phrase, because "hey dilo" as
-/// separate phrases was lost in continuous speech. With `wake_word` off, idle hears
+/// Every command also appears joined to each wake form, because "dilo" and "hey dilo" as
+/// separate phrases were lost in continuous speech. With `wake_word` off, idle hears
 /// nothing.
 pub fn grammar(
     lang: Lang,
@@ -579,7 +579,7 @@ mod tests {
             true,
             "hey dilo clic siete"
         ));
-        assert!(!has(
+        assert!(has(
             Lang::Es,
             &[7],
             State::Listening,
@@ -587,9 +587,10 @@ mod tests {
             "dilo clic siete"
         ));
         assert!(!has(Lang::Es, &[7], State::Listening, true, "clic ocho"));
-        // Idle hears commands only after the wake phrase.
+        // Idle hears commands only after a wake phrase.
         assert!(!has(Lang::Es, &[7], State::Idle, true, "clic siete"));
-        assert!(!has(Lang::Es, &[7], State::Idle, true, "dilo clic siete"));
+        assert!(has(Lang::Es, &[7], State::Idle, true, "dilo clic siete"));
+        assert!(has(Lang::Es, &[7], State::Idle, true, "dilo"));
         assert!(has(
             Lang::Es,
             &[7],
@@ -604,6 +605,13 @@ mod tests {
             grammar(Lang::Es, &apps, &[7], State::Idle, false),
             [UNKNOWN]
         );
+        assert!(!has(
+            Lang::Es,
+            &[7],
+            State::Listening,
+            false,
+            "dilo clic siete"
+        ));
         assert!(!has(
             Lang::Es,
             &[7],
