@@ -260,6 +260,9 @@ impl<'a> Input<'a> {
         expected_generation: u64,
         expected_window: Window,
     ) -> Result<bool> {
+        if !window_focused(self.x11, expected_window) {
+            return Ok(false);
+        }
         let mut unicode = self.unicode.borrow_mut();
         if unicode.is_none() {
             *unicode = Some(UnicodeMap::new(self.x11)?);

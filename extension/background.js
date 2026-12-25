@@ -253,9 +253,16 @@ chrome.runtime.onMessage.addListener((message, sender) => {
         if (!frames) framesByTab.set(tabId, (frames = new Set()));
         frames.add(frameId);
       }
-      // A new document in a labeled tab means the old labels are gone.
-      if (labels && labels.tabId === tabId) clearLabels("navigate", true);
       connect();
+      return false;
+    case "unload":
+      // The top-level page is going away; forget all its frames, including
+      // subframes whose content scripts are destroyed. Pages without content
+      // scripts (for example chrome:// pages) then legitimately have no labels.
+      if (tabId !== undefined && frameId === 0) {
+        framesByTab.delete(tabId);
+        if (labels && labels.tabId === tabId) clearLabels("navigate", true);
+      }
       return false;
     case "cleared":
       if (labels && labels.tabId === tabId) {

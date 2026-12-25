@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -25,6 +25,9 @@ use tokio::{
     time::timeout,
 };
 use tracing_subscriber::fmt::MakeWriter;
+
+#[path = "common/mod.rs"]
+mod common;
 
 const DUMMY_KEY: &str = "sk-or-v1-DUMMY_SECRET_KEY_MUST_NEVER_LEAK_9f8e7d6c";
 
@@ -719,4 +722,206 @@ async fn dummy_key_never_appears_in_debug_errors_or_logs() {
             "dummy API key leaked into output: {text}"
         );
     }
+}
+
+/// Manual live check: spends OpenRouter credit and is ignored by default.
+///
+/// Run with the real key in the environment, never logged:
+/// `cargo test --all-features --test openrouter live_openrouter_latency_accuracy_cost -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "spends OpenRouter credit; run manually with OPENROUTER_API_KEY"]
+async fn live_openrouter_latency_accuracy_cost() {
+    use dilo::{
+        command::Lang,
+        stt::openrouter::{OpenRouterConfig, default_usage_path},
+    };
+
+    let Ok(key) = std::env::var("OPENROUTER_API_KEY") else {
+        eprintln!("SKIP live check: OPENROUTER_API_KEY is not set");
+        return;
+    };
+    if key.trim().is_empty() {
+        eprintln!("SKIP live check: OPENROUTER_API_KEY is empty");
+        return;
+    }
+    if dilo::stt::openrouter::default_usage_path()
+        .as_os_str()
+        .is_empty()
+    {
+        eprintln!("SKIP live check: no usage path");
+        return;
+    }
+    if let Some(problem) = common::missing() {
+        eprintln!("SKIP live check: {problem}");
+        return;
+    }
+
+    let phrases: [(Lang, &str); 30] = [
+        (Lang::Es, "hola mundo"),
+        (Lang::Es, "buenos días a todos"),
+        (Lang::Es, "la reunión empieza ahora"),
+        (Lang::Es, "dictado en español"),
+        (Lang::Es, "quiero comprar pan"),
+        (Lang::Es, "el niño come una manzana"),
+        (Lang::Es, "abre la ventana por favor"),
+        (Lang::Es, "vamos al parque mañana"),
+        (Lang::Es, "necesito enviar el correo"),
+        (Lang::Es, "gracias por tu ayuda"),
+        (Lang::Es, "el tren sale a las ocho"),
+        (Lang::Es, "cómo estás hoy"),
+        (Lang::Es, "la música suena muy bien"),
+        (Lang::Es, "apaga la luz del salón"),
+        (Lang::Es, "escribe una nota rápida"),
+        (Lang::En, "hello world"),
+        (Lang::En, "the meeting starts now"),
+        (Lang::En, "please send me the report"),
+        (Lang::En, "turn on the lights"),
+        (Lang::En, "this is a dictation test"),
+        (Lang::En, "open the browser window"),
+        (Lang::En, "where is the train station"),
+        (Lang::En, "I need a cup of coffee"),
+        (Lang::En, "let us meet tomorrow morning"),
+        (Lang::En, "close the door quietly"),
+        (Lang::En, "the weather is very nice today"),
+        (Lang::En, "write a short message"),
+        (Lang::En, "thank you for your help"),
+        (Lang::En, "the music sounds great"),
+        (Lang::En, "scroll down the page"),
+    ];
+    let clips: Vec<(Lang, String, Vec<i16>)> = phrases
+        .iter()
+        .map(|&(lang, text)| {
+            (
+                lang,
+                text.to_owned(),
+                common::synth(text, lang, 130).expect("synthesize speech"),
+            )
+        })
+        .collect();
+
+    let norm = |text: &str| -> String {
+        text.to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // Provider preference: order Groq first, then no preference, same clips.
+    let config_order = OpenRouterConfig {
+        prefer_groq: true,
+        ..OpenRouterConfig::default()
+    };
+    let config_plain = OpenRouterConfig {
+        prefer_groq: false,
+        ..OpenRouterConfig::default()
+    };
+    // Keep the real default ledger path so the daily cap is enforced across runs.
+    assert_eq!(config_order.usage_path, default_usage_path());
+
+    let order_client = OpenRouterClient::from_env(config_order.clone()).expect("client");
+    let plain_client = OpenRouterClient::from_env(config_plain).expect("client");
+    // Warm both connections once, which does not send audio.
+    order_client.warm_up().await.expect("warm-up order");
+    plain_client.warm_up().await.expect("warm-up plain");
+
+    let mut latencies_order = Vec::new();
+    let mut latencies_plain = Vec::new();
+    let mut correct_order = 0usize;
+    let mut correct_plain = 0usize;
+    let mut costs_order = 0.0f64;
+    let mut costs_plain = 0.0f64;
+    let mut total_spend = 0.0f64;
+    for (index, (_lang, expected, clip)) in clips.iter().enumerate() {
+        for (client, latencies, correct, cost_acc) in [
+            (
+                &order_client,
+                &mut latencies_order,
+                &mut correct_order,
+                &mut costs_order,
+            ),
+            (
+                &plain_client,
+                &mut latencies_plain,
+                &mut correct_plain,
+                &mut costs_plain,
+            ),
+        ] {
+            let before_call = client.today_usage().map(|u| u.cost_usd).unwrap_or(0.0);
+            let started = Instant::now();
+            let transcript = client
+                .transcribe_audio(clip)
+                .await
+                .expect("live transcription");
+            let elapsed = started.elapsed();
+            latencies.push(elapsed);
+            let usage = client.today_usage().expect("usage");
+            *cost_acc += (usage.cost_usd - before_call).max(0.0);
+            total_spend = usage.cost_usd;
+            if norm(&transcript.text.0) == norm(expected) {
+                *correct += 1;
+            } else {
+                eprintln!(
+                    "live miss {}: expected {:?} got {:?}",
+                    index, expected, transcript.text.0
+                );
+            }
+        }
+    }
+    let after = order_client.today_usage().unwrap_or_default();
+    let stats = |samples: &[Duration]| {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let median = (sorted[(n - 1) / 2] + sorted[n / 2]) / 2;
+        let p95 = sorted[(n * 95).div_ceil(100) - 1];
+        (median, p95, *sorted.last().unwrap())
+    };
+    let (om, op, ox) = stats(&latencies_order);
+    let (pm, pp, px) = stats(&latencies_plain);
+    eprintln!(
+        "live provider order=groq: n={} correct={}/{} median={om:?} p95={op:?} max={ox:?} cost={costs_order:.6} (ledger {:.6})",
+        clips.len(),
+        correct_order,
+        clips.len(),
+        after.cost_usd
+    );
+    eprintln!(
+        "live provider default: n={} correct={}/{} median={pm:?} p95={pp:?} max={px:?} cost={costs_plain:.6}",
+        clips.len(),
+        correct_plain,
+        clips.len()
+    );
+    eprintln!(
+        "live usage ledger: seconds={:.3} requests={} cost=${:.6} total_tracked=${:.6}",
+        after.seconds, after.requests, after.cost_usd, total_spend
+    );
+
+    // Backup model on one short clip.
+    let backup_config = OpenRouterConfig {
+        primary_model: BACKUP_MODEL.to_owned(),
+        backup_model: None,
+        ..OpenRouterConfig::default()
+    };
+    let backup_client = OpenRouterClient::from_env(backup_config).expect("backup client");
+    backup_client.warm_up().await.expect("warm-up backup");
+    let backup_clip = clips
+        .iter()
+        .find(|(_, text, _)| text == "hello world")
+        .map(|(_, _, clip)| clip.as_slice())
+        .expect("English test clip");
+    let started = Instant::now();
+    let backup = backup_client
+        .transcribe_audio(backup_clip)
+        .await
+        .expect("backup transcription");
+    eprintln!(
+        "live backup {}: {:?} elapsed={:?} usage={:?}",
+        BACKUP_MODEL,
+        backup.text.0,
+        started.elapsed(),
+        backup_client.today_usage().ok()
+    );
 }

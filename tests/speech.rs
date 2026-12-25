@@ -608,3 +608,54 @@ fn the_noise_level_is_learned_for_each_microphone() {
     vad.switch("loud");
     assert_eq!(vad.noise(), loud);
 }
+
+fn dictation_audio(events: &[SttEvent]) -> Vec<&[i16]> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SttEvent::DictationAudio { audio, .. } => Some(audio.0.as_slice()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn dictation_local_stop_only_when_spoken_alone() {
+    for (phrase, lang) in [("para", Lang::Es), ("stop", Lang::En)] {
+        let Some(mut rig) = Rig::new(State::Dictating) else {
+            return;
+        };
+        let events = rig.say(phrase, lang);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SttEvent::DictationAudio { .. })),
+            "{phrase} alone must not be sent as dictation audio: {events:?}"
+        );
+        assert_eq!(
+            commands(&events, lang),
+            [Command::Stop],
+            "{phrase} alone must be a local stop: {events:?}"
+        );
+    }
+    for (phrase, lang) in [
+        ("para la música", Lang::Es),
+        ("please stop now", Lang::En),
+        ("stop the music", Lang::En),
+    ] {
+        let Some(mut rig) = Rig::new(State::Dictating) else {
+            return;
+        };
+        let events = rig.say(phrase, lang);
+        assert!(
+            commands(&events, lang).is_empty(),
+            "{phrase} inside a sentence must not stop: {events:?}"
+        );
+        let audio = dictation_audio(&events);
+        assert_eq!(audio.len(), 1, "{phrase} must be sent as text: {events:?}");
+        assert!(
+            dilo::stt::openrouter::has_speech(audio[0]),
+            "{phrase} audio looks empty"
+        );
+    }
+}

@@ -109,6 +109,8 @@ pub struct ActiveWindowInfo {
     pub class: String,
     /// Client area in X11 root coordinates.
     pub geometry: Rect,
+    /// The X11 window ID of the active toplevel.
+    pub window: u64,
 }
 
 /// A fixed, localized-safe message drawn by the overlay.
@@ -120,6 +122,14 @@ pub enum Notice {
     HerdrUncertain,
     /// A herdr tab command failed or timed out.
     HerdrFailed,
+    /// The daily dictation spend cap is reached.
+    DictationCap,
+    /// Cloud dictation has no API key configured.
+    DictationNoKey,
+    /// Cloud dictation cannot reach the network.
+    DictationNoNetwork,
+    /// Cloud dictation failed (timeout, server error or no speech).
+    DictationFailed,
 }
 
 impl Notice {
@@ -128,7 +138,23 @@ impl Notice {
             Self::Terminal => "Terminal: no labels here; use typing and keys",
             Self::HerdrUncertain => "herdr tab: not sure which tab; nothing done",
             Self::HerdrFailed => "herdr tab: command failed",
+            Self::DictationCap => "Dictation limit reached; local commands still work",
+            Self::DictationNoKey => "Dictation needs OPENROUTER_API_KEY; local commands still work",
+            Self::DictationNoNetwork => {
+                "Dictation unavailable: no network; local commands still work"
+            }
+            Self::DictationFailed => "Dictation failed; local commands still work",
         }
+    }
+
+    pub fn is_dictation(self) -> bool {
+        matches!(
+            self,
+            Self::DictationCap
+                | Self::DictationNoKey
+                | Self::DictationNoNetwork
+                | Self::DictationFailed
+        )
     }
 }
 
@@ -182,6 +208,11 @@ pub enum Input {
     Scroll(Scroll),
     /// Never contains control characters, so it cannot press Enter.
     Type(Spoken),
+    /// Type text only if the original window still has keyboard focus.
+    TypeInWindow {
+        text: Spoken,
+        window: Option<u64>,
+    },
     /// Uses the active application's key map.
     DeleteWord,
     /// Uses the active application's key map, or answers [`X11Event::UseHerdr`].
@@ -218,12 +249,22 @@ pub enum IoEvent {
         generation: u64,
         scan: u64,
         labels: Vec<Label>,
+        /// The names came from the browser extension, which also draws them.
+        browser: bool,
     },
     /// Answer to [`IoRequest::Transcribe`]; `None` if it failed.
     Transcribed {
         id: CommandId,
         generation: u64,
         text: Option<Spoken>,
+    },
+    /// Cloud dictation could not run (cap, key, network or provider error).
+    DictationUnavailable { generation: u64, notice: Notice },
+    /// Answer to [`IoRequest::Activate`].
+    BrowserActivated {
+        id: CommandId,
+        generation: u64,
+        ok: bool,
     },
     /// Answer to [`IoRequest::HerdrTab`].
     HerdrDone {
@@ -254,6 +295,8 @@ pub enum IoRequest {
         area: Rect,
         level: u8,
     },
+    /// Hide any labels drawn by the browser extension.
+    ClearBrowser,
     /// Activate an element in the browser.
     Activate {
         id: CommandId,
@@ -271,6 +314,8 @@ pub enum IoRequest {
         generation: u64,
         tab: Tab,
     },
+    /// Warm the dictation connection when dictation is activated.
+    PrepareDictation { generation: u64 },
     Transcribe {
         id: CommandId,
         generation: u64,
@@ -307,6 +352,10 @@ impl Outcome {
             Self::Notice(Notice::Terminal) => "notice: terminal".into(),
             Self::Notice(Notice::HerdrUncertain) => "notice: herdr uncertain".into(),
             Self::Notice(Notice::HerdrFailed) => "notice: herdr failed".into(),
+            Self::Notice(Notice::DictationCap) => "notice: dictation cap".into(),
+            Self::Notice(Notice::DictationNoKey) => "notice: dictation no key".into(),
+            Self::Notice(Notice::DictationNoNetwork) => "notice: dictation no network".into(),
+            Self::Notice(Notice::DictationFailed) => "notice: dictation failed".into(),
             Self::Zoomed { count } => format!("zoomed: {count}"),
             Self::Clicked => "clicked".into(),
             Self::Executed(kind) => format!("{kind}: ok"),
@@ -332,6 +381,7 @@ pub enum Rejection {
     NotListening,
     UnknownLabel,
     DictationFailed,
+    ClickFailed,
 }
 
 impl Rejection {
@@ -342,6 +392,7 @@ impl Rejection {
             Self::NotListening => "not listening",
             Self::UnknownLabel => "unknown label",
             Self::DictationFailed => "dictation failed",
+            Self::ClickFailed => "click failed",
         }
     }
 }

@@ -82,6 +82,7 @@ impl Rig {
             generation,
             scan,
             labels: labels.to_vec(),
+            browser: false,
         }))
     }
 
@@ -438,7 +439,13 @@ fn dictation_types_the_text_without_line_breaks() {
         [Action::Io(IoRequest::Transcribe { .. })]
     ));
     let actions = rig.transcribed(0, Some("hola\nmundo\n"));
-    assert_eq!(inputs(&actions), [Input::Type(Spoken("hola mundo".into()))]);
+    assert_eq!(
+        inputs(&actions),
+        [Input::TypeInWindow {
+            text: Spoken("hola mundo".into()),
+            window: None,
+        }]
+    );
     assert_eq!(rig.core.state(), State::Listening);
 }
 
@@ -612,6 +619,7 @@ fn window(class: &str, geometry: Rect) -> Event {
         pid: 42,
         class: class.into(),
         geometry,
+        window: 42,
     }))
 }
 
@@ -1007,4 +1015,192 @@ fn hotkey_cancel_settles_a_herdr_action_that_returns_late() {
             reason: Rejection::Stale,
         }]
     );
+}
+
+#[test]
+fn browser_labels_are_clicked_through_extension_and_cleared() {
+    let labels = [
+        label(3, Target::Browser { element: 3 }),
+        label(4, Target::Browser { element: 4 }),
+    ];
+    let mut rig = Rig::new();
+    rig.wake();
+    let (generation, scan) = scan_of(&rig.say("etiquetas"));
+    let id = CommandId::next();
+    let actions = rig.send(Event::Io(IoEvent::Scanned {
+        id,
+        generation,
+        scan,
+        labels: labels.to_vec(),
+        browser: true,
+    }));
+    // The extension draws these; Dilo keeps its own overlay hidden.
+    assert!(shown_labels(&actions).is_none());
+    assert!(actions.contains(&Action::Finished {
+        id,
+        outcome: Outcome::Labels { count: 2 },
+    }));
+    assert!(actions.contains(&Action::Stt(SttRequest::SetLabels(vec![3, 4]))));
+
+    let click = rig.say("clic tres");
+    let (id, generation) = click
+        .iter()
+        .find_map(|action| match action {
+            Action::Io(IoRequest::Activate {
+                id,
+                generation,
+                element: 3,
+            }) => Some((*id, *generation)),
+            _ => None,
+        })
+        .expect("activate request");
+    assert!(
+        !click
+            .iter()
+            .any(|action| matches!(action, Action::Io(IoRequest::ClearBrowser))),
+        "activation clears the extension labels itself"
+    );
+    let done = rig.send(Event::Io(IoEvent::BrowserActivated {
+        id,
+        generation,
+        ok: true,
+    }));
+    assert!(done.contains(&Action::Finished {
+        id,
+        outcome: Outcome::Clicked,
+    }));
+
+    // A failed activation is reported and does not click anything else.
+    rig.wake();
+    let (generation, scan) = scan_of(&rig.say("etiquetas"));
+    rig.send(Event::Io(IoEvent::Scanned {
+        id: CommandId::next(),
+        generation,
+        scan,
+        labels: labels.to_vec(),
+        browser: true,
+    }));
+    let click = rig.say("clic tres");
+    let (id, generation) = click
+        .iter()
+        .find_map(|action| match action {
+            Action::Io(IoRequest::Activate {
+                id,
+                generation,
+                element: 3,
+            }) => Some((*id, *generation)),
+            _ => None,
+        })
+        .expect("activate request");
+    let failed = rig.send(Event::Io(IoEvent::BrowserActivated {
+        id,
+        generation,
+        ok: false,
+    }));
+    assert!(failed.contains(&Action::Rejected {
+        id,
+        reason: Rejection::ClickFailed,
+    }));
+
+    // Hiding labels for another command or rejecting them clears the web labels.
+    let (generation, scan) = scan_of(&rig.say("etiquetas"));
+    rig.send(Event::Io(IoEvent::Scanned {
+        id: CommandId::next(),
+        generation,
+        scan,
+        labels: labels.to_vec(),
+        browser: true,
+    }));
+    let actions = rig.say("sube");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Io(IoRequest::ClearBrowser)))
+    );
+    let cancel = rig.say("para");
+    assert!(cancel.contains(&Action::Io(IoRequest::Cancel)));
+}
+
+#[test]
+fn browser_empty_scan_falls_back_to_the_grid() {
+    let mut rig = Rig::new();
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    rig.send(window("Google-chrome", area));
+    let (generation, scan) = scan_of(&rig.typed("etiquetas"));
+    let actions = rig.send(Event::Io(IoEvent::Scanned {
+        id: CommandId::next(),
+        generation,
+        scan,
+        labels: Vec::new(),
+        browser: true,
+    }));
+    let (labels, notice) = shown_labels(&actions).expect("grid shown for unlabelable page");
+    assert_eq!(notice, None);
+    assert_eq!(labels.len(), 48);
+    assert_eq!(labels[0].target, Target::Zoom { level: 1 });
+}
+
+#[test]
+fn dictation_warms_and_types_only_in_the_original_window() {
+    let mut rig = Rig::new();
+    rig.wake();
+    rig.send(window(
+        "Editor",
+        Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+    ));
+    let actions = rig.say("dictado");
+    assert!(actions.contains(&Action::Stt(SttRequest::StartDictation { generation: 0 })));
+    assert!(actions.contains(&Action::Io(IoRequest::PrepareDictation { generation: 0 })));
+    let actions = rig.transcribed(0, Some("hola"));
+    assert_eq!(
+        inputs(&actions),
+        [Input::TypeInWindow {
+            text: Spoken("hola".into()),
+            window: Some(42),
+        }]
+    );
+}
+
+#[test]
+fn dictation_unavailable_shows_a_notice_and_local_commands_keep_working() {
+    for notice in [
+        Notice::DictationCap,
+        Notice::DictationNoKey,
+        Notice::DictationNoNetwork,
+    ] {
+        let mut rig = Rig::new();
+        rig.wake();
+        rig.say("dictado");
+        assert_eq!(rig.core.state(), State::Dictating);
+        let actions = rig.send(Event::Io(IoEvent::DictationUnavailable {
+            generation: 0,
+            notice,
+        }));
+        let (labels, shown) = shown_labels(&actions).expect("notice shown");
+        assert!(labels.is_empty());
+        assert_eq!(shown, Some(notice));
+        assert_eq!(rig.core.state(), State::Listening);
+        // The old dictation generation can no longer type or show anything.
+        assert!(rig.transcribed(0, Some("viejo")).is_empty());
+        // Local commands still run.
+        let actions = rig.typed("sube");
+        assert_eq!(inputs(&actions), [Input::Scroll(dilo::command::Scroll::Up)]);
+        assert_eq!(
+            rig.say("etiquetas")
+                .iter()
+                .filter(|action| matches!(action, Action::Io(IoRequest::Scan { .. })))
+                .count(),
+            1
+        );
+    }
 }
