@@ -1,5 +1,5 @@
 use dilo::{
-    command::{Command, Key, Lang, Recognition, Scroll, Tab, fold, parse, resolve},
+    command::{Command, Key, Lang, Preference, Recognition, Scroll, Tab, fold, parse, resolve},
     config::Config,
     messages::Spoken,
     numbers::{self, Number},
@@ -171,54 +171,135 @@ fn waits_only_when_a_longer_label_is_on_screen() {
     assert!(!seven.may_continue_to(&[7, 70, 700]));
 }
 
-#[test]
-fn ambiguity_between_the_two_models() {
-    let heard = |text: &str, confidence| Recognition {
+/// Resolves what the Spanish and English models heard, with the index of the winner.
+fn choose(
+    (es, es_confidence): (&str, f32),
+    (en, en_confidence): (&str, f32),
+    labels: Option<Lang>,
+    last: Option<Lang>,
+    primary: Lang,
+) -> Option<(Command, usize, bool)> {
+    let heard = |text: &str, confidence, lang| Recognition {
         text: Spoken(text.into()),
         confidence,
+        lang,
         engine: "test",
     };
-    // Spanish result, English result, expected command and the index it came from.
+    let candidates = [
+        heard(es, es_confidence, Lang::Es),
+        heard(en, en_confidence, Lang::En),
+    ];
+    let preference = Preference {
+        labels,
+        last,
+        primary,
+    };
+    resolve(&candidates, &Config::default().apps, 0.6, preference)
+        .map(|choice| (choice.command, choice.index, choice.unambiguous))
+}
+
+#[test]
+fn models_that_do_not_conflict() {
     let table = [
         // Only one model matched a command.
-        (("etiquetas", 0.9), ("the", 1.0), Some((Command::Labels, 0))),
-        (("de", 1.0), ("labels", 0.7), Some((Command::Labels, 1))),
+        (
+            ("etiquetas", 0.9),
+            ("the", 1.0),
+            Some((Command::Labels, 0, true)),
+        ),
+        (
+            ("de", 1.0),
+            ("labels", 0.7),
+            Some((Command::Labels, 1, true)),
+        ),
         // Both agree; the surer one is taken.
         (
             ("tab", 0.7),
             ("tab", 0.9),
-            Some((Command::Press(Key::Tab), 1)),
+            Some((Command::Press(Key::Tab), 1, false)),
         ),
         (
             ("clic siete", 0.9),
             ("click seven", 0.8),
-            Some((click(7, None), 0)),
+            Some((click(7, None), 0, false)),
         ),
-        // Different commands never run, whatever the confidence.
-        (
-            ("clic treinta y dos", 0.7),
-            ("click twenty four", 1.0),
-            None,
-        ),
-        (("sube", 1.0), ("scroll down", 0.6), None),
-        // Stop is safe, so it wins.
-        (("para", 0.7), ("tab", 1.0), Some((Command::Stop, 0))),
         // Below the floor or not a number: ignored.
         (
             ("sube", 0.5),
             ("scroll down", 0.6),
-            Some((Command::Scroll(Scroll::Down), 1)),
+            Some((Command::Scroll(Scroll::Down), 1, true)),
         ),
         (("sube", f32::NAN), ("", 1.0), None),
         (("para", 0.2), ("", 1.0), None),
     ];
-    let apps = Config::default().apps;
-    for ((es, es_confidence), (en, en_confidence), expected) in table {
-        let candidates = [heard(es, es_confidence), heard(en, en_confidence)];
-        assert_eq!(
-            resolve(&candidates, &apps, 0.6),
-            expected,
-            "{es:?} / {en:?}"
-        );
+    // The languages preferred must make no difference.
+    for lang in [Lang::Es, Lang::En] {
+        for (es, en, expected) in table.clone() {
+            let chosen = choose(es, en, Some(lang), Some(lang), lang);
+            assert_eq!(chosen, expected, "{es:?} / {en:?}");
+        }
+    }
+}
+
+#[test]
+fn stop_wins_every_conflict() {
+    for lang in [Lang::Es, Lang::En] {
+        for (es, en, index) in [
+            ("para", "tab", 0),
+            ("clic uno", "stop", 1),
+            ("para", "type a", 0),
+        ] {
+            let chosen = choose((es, 0.6), (en, 1.0), Some(lang), Some(lang), lang);
+            assert_eq!(
+                chosen,
+                Some((Command::Stop, index, false)),
+                "{es:?} / {en:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn language_decides_conflicts() {
+    use Lang::{En, Es};
+    let number = ("clic treinta y dos", "click twenty four");
+    let fixed = ("sube", "scroll down");
+    // Heard, language of the labels, last language, primary language, expected index.
+    let table = [
+        // The labels decide numbers, whatever else.
+        (number, Some(Es), Some(En), En, 0),
+        (number, Some(En), Some(Es), Es, 1),
+        (number, None, Some(En), Es, 1),
+        (number, None, None, Es, 0),
+        // They decide nothing else.
+        (fixed, Some(Es), Some(En), Es, 1),
+        (fixed, Some(En), Some(Es), En, 0),
+        (fixed, Some(En), None, Es, 0),
+        (fixed, Some(Es), None, En, 1),
+        (("clic uno", "scroll down"), Some(Es), Some(En), Es, 1),
+        // Fixed commands beat free text.
+        (("escribe hola", "escape"), Some(Es), Some(Es), Es, 1),
+        (("baja", "type a"), Some(En), Some(En), En, 0),
+        // Two texts are an ordinary conflict.
+        (("escribe hola", "type all a"), Some(Es), Some(En), Es, 1),
+    ];
+    for ((es, en), labels, last, primary, index) in table {
+        // Confidence must not matter.
+        for (es_confidence, en_confidence) in [(0.6, 1.0), (1.0, 0.6)] {
+            let chosen = choose(
+                (es, es_confidence),
+                (en, en_confidence),
+                labels,
+                last,
+                primary,
+            );
+            let apps = Config::default().apps;
+            let expected = parse([es, en][index], &apps).unwrap();
+            assert_eq!(
+                chosen,
+                Some((expected, index, false)),
+                "{es:?} / {en:?}, {labels:?} {last:?} {primary:?}"
+            );
+        }
     }
 }

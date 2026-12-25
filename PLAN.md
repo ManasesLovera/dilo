@@ -279,13 +279,20 @@ module and the rule becomes `deny` with a single exception.
 - **Speech engine trait:** takes 16 kHz mono audio and returns text, timing and engine
   name. Commands and dictation can therefore change engine separately.
 - **Two languages:** the Spanish and English small models hear the same audio, each
-  with its own restricted vocabulary. A phrase runs only if one model matches a whole
-  command. `para` and `stop` win over any conflict, so a cancel is never swallowed. How
-  to choose when the models match other different commands is **open and must be
-  decided before M2**: M0 showed that neither comparing confidence nor running nothing
-  is good enough, section 9. The 160 ms of silence is fed to both models before asking
-  for the result. App names work in both languages through aliases. Mixing inside one
-  command, such as "clic seven", is not covered in the first iteration.
+  with its own restricted vocabulary. `para` and `stop` from either model always win,
+  so a cancel is never swallowed. If only one model matches a whole command, or both
+  match the same action, it runs. For different numbers, the language of the command
+  that showed the current labels or grid wins (`etiquetas` means Spanish, `labels`
+  means English). For other conflicts, a fixed command beats free text, then the
+  language of the last unambiguous command wins, then the primary language (Spanish by
+  default). The check that a number is on screen runs after this choice, never to
+  switch to the other model's number. Measured with the M0 method (`clic`/`click` 1 to
+  99 with matching label language, synthetic speech): Spanish 91 of 99 right for its
+  own model, 91 correct, 0 blocked, 8 wrong; English 93 of 99 right for its own model,
+  93 correct, 0 blocked, 6 wrong; peak RSS 239 MB (244764 kB). Synthetic accuracy is
+  not real accuracy. The 160 ms of silence is fed to both models before asking for the
+  result. App names work in both languages through aliases. Mixing inside one command,
+  such as "clic seven", is not covered in the first iteration.
 - **Microphones:** Dilo follows the system default input and reconnects when a headset
   is plugged in or removed. A setting can pin one device. The silence threshold adapts
   to each microphone.

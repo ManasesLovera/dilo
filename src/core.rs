@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    command::{self, Apps, Command},
+    command::{self, Apps, Command, Lang, Preference},
     config::Config,
     labels::{Label, Target},
     messages::{
@@ -56,6 +56,8 @@ pub struct Core {
     apps: Apps,
     timeout: Duration,
     min_confidence: f32,
+    /// Which language wins when the two speech models disagree.
+    preference: Preference,
     /// When listening ends. Unset while the user is speaking.
     deadline: Option<Instant>,
     /// When labels shown while idle are hidden.
@@ -78,6 +80,11 @@ impl Core {
             apps: config.apps.clone(),
             timeout: config.listening_timeout,
             min_confidence: config.min_confidence,
+            preference: Preference {
+                labels: None,
+                last: None,
+                primary: config.primary_language,
+            },
             deadline: None,
             labels_deadline: None,
             speaking: false,
@@ -193,11 +200,16 @@ impl Core {
                 candidates,
                 times: _,
             } => {
-                let found = command::resolve(&candidates, &self.apps, self.min_confidence);
+                let found = command::resolve(
+                    &candidates,
+                    &self.apps,
+                    self.min_confidence,
+                    self.preference,
+                );
                 match found {
                     None => out.push(rejected(id, Rejection::NotACommand)),
                     // Stop applies in every state, even if heard before a cancel.
-                    Some((Command::Stop, _)) => {
+                    Some(choice) if choice.command == Command::Stop => {
                         out.push(parsed(id, &Command::Stop));
                         self.cancel(now, out);
                     }
@@ -207,7 +219,16 @@ impl Core {
                     Some(_) if self.state != State::Listening => {
                         out.push(rejected(id, Rejection::NotListening));
                     }
-                    Some((command, _)) => self.run(id, command, now, out),
+                    Some(choice) => {
+                        let lang = candidates[choice.index].lang;
+                        if choice.unambiguous {
+                            self.preference.last = Some(lang);
+                        }
+                        if choice.command == Command::Labels {
+                            self.preference.labels = Some(lang);
+                        }
+                        self.run(id, choice.command, now, out);
+                    }
                 }
             }
             SttEvent::DictationAudio {
@@ -243,7 +264,13 @@ impl Core {
             Some(_) if self.state == State::Dictating => {
                 out.push(rejected(id, Rejection::NotListening));
             }
-            Some(command) => self.run(id, command, now, out),
+            Some(command) => {
+                if command == Command::Labels {
+                    let english = command::fold(&text.0) == "labels";
+                    self.preference.labels = Some(if english { Lang::En } else { Lang::Es });
+                }
+                self.run(id, command, now, out);
+            }
         }
     }
 

@@ -225,7 +225,7 @@ pub enum IoRequest {
 /// Why nothing ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
-    /// Not a whole command, too unsure, or the two languages disagree.
+    /// Not a whole command, or too unsure.
     NotACommand,
     /// Recognized before a cancellation.
     Stale,
