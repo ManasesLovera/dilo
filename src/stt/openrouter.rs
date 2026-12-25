@@ -48,6 +48,12 @@ pub const DEFAULT_DAILY_CAP_USD: f64 = 0.05;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Environment variable holding the OpenRouter API key.
 pub const API_KEY_ENV: &str = "OPENROUTER_API_KEY";
+/// Optional override of the OpenRouter origin, for a local fake server in tests.
+pub const BASE_URL_ENV: &str = "DILO_OPENROUTER_BASE_URL";
+/// Optional override of the per-request timeout in milliseconds.
+pub const TIMEOUT_MS_ENV: &str = "DILO_DICTATION_TIMEOUT_MS";
+/// Optional override of the daily cap in US dollars.
+pub const DAILY_CAP_ENV: &str = "DILO_DICTATION_CAP_USD";
 /// Engine name reported in [`Transcript::engine`].
 pub const ENGINE_NAME: &str = "openrouter";
 
@@ -145,6 +151,35 @@ impl Default for OpenRouterConfig {
             daily_cap_usd: DEFAULT_DAILY_CAP_USD,
             usage_path: default_usage_path(),
         }
+    }
+}
+
+impl OpenRouterConfig {
+    /// Defaults with optional test/operator overrides from the environment.
+    /// Invalid values keep their defaults.
+    pub fn from_env() -> Self {
+        let mut config = Self::default();
+        if let Some(url) = env::var(BASE_URL_ENV)
+            .ok()
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        {
+            config.base_url = url.trim_end_matches('/').to_owned();
+        }
+        if let Some(ms) = env::var(TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+        {
+            config.timeout = Duration::from_millis(ms);
+        }
+        if let Some(cap) = env::var(DAILY_CAP_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|cap| cap.is_finite() && *cap >= 0.0)
+        {
+            config.daily_cap_usd = cap;
+        }
+        config
     }
 }
 
@@ -586,7 +621,8 @@ struct TranscriptionResponse {
 
 #[derive(Deserialize)]
 struct UsageInfo {
-    #[serde(default)]
+    /// OpenRouter documents `seconds`; older/fake responses use `audio_duration_seconds`.
+    #[serde(default, alias = "seconds")]
     audio_duration_seconds: Option<f64>,
     #[serde(default)]
     cost: Option<f64>,

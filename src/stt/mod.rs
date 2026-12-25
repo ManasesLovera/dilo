@@ -19,7 +19,7 @@ use crate::{
     command::{self, Apps, Command, Lang, Recognition},
     config::Config,
     core::{Generation, State},
-    messages::{SpeechTimes, Spoken, SttEvent, SttRequest},
+    messages::{Audio, SpeechTimes, Spoken, SttEvent, SttRequest},
     metrics::CommandId,
     vad::Vad,
 };
@@ -73,6 +73,8 @@ const TRAILING_SILENCE: Duration = Duration::from_millis(160);
 const UNFINISHED_SILENCE: Duration = Duration::from_millis(300);
 /// Silence that ends a text to type.
 const TEXT_SILENCE: Duration = Duration::from_millis(500);
+/// Longer silence that ends a cloud dictation utterance.
+const DICTATION_SILENCE: Duration = Duration::from_millis(500);
 /// Frames with voice in a row that start a phrase, so clicks and knocks do not.
 const ONSET: usize = 2;
 /// Frames kept from before the voice was noticed: 300 ms.
@@ -134,6 +136,8 @@ struct Heard {
     command_start: usize,
     /// The silence that ends the phrase, given these words.
     needed: Duration,
+    /// During dictation, `para` or `stop` said alone (language, word, confidence).
+    dictation_stop: Option<(Lang, String, f32)>,
 }
 
 impl Listener {
@@ -170,17 +174,25 @@ impl Listener {
     pub fn request(&mut self, request: SttRequest) -> Result<Vec<SttEvent>, SttError> {
         match request {
             SttRequest::SetState(state) if state != self.state => {
+                let leaving_dictation = self.state == State::Dictating;
                 self.state = state;
+                let mut events = Vec::new();
+                if leaving_dictation {
+                    // Drop any unfinished dictation utterance so it cannot later be
+                    // heard as a command, and release the core's speaking flag.
+                    events = self.interrupt()?;
+                }
                 self.update_grammar()?;
+                return Ok(events);
             }
             SttRequest::SetLabels(labels) if labels != self.labels => {
                 self.labels = labels;
                 self.update_grammar()?;
             }
             SttRequest::SetState(_) | SttRequest::SetLabels(_) => {}
-            // Cloud dictation is not implemented yet, so the core must not wait for it.
-            SttRequest::StartDictation { generation } => {
-                return Ok(vec![SttEvent::DictationFailed { generation }]);
+            SttRequest::StartDictation { generation: _ } => {
+                self.lead_in.clear();
+                self.onset = 0;
             }
         }
         Ok(Vec::new())
@@ -288,12 +300,18 @@ impl Listener {
     pub fn interrupt(&mut self) -> Result<Vec<SttEvent>, SttError> {
         self.lead_in.clear();
         self.onset = 0;
-        if self.phrase.take().is_none() {
-            return Ok(Vec::new());
+        let mut events = Vec::new();
+        if self.phrase.take().is_some() {
+            self.es.restart()?;
+            self.en.restart()?;
+            events.push(SttEvent::SpeechEnded);
         }
-        self.es.restart()?;
-        self.en.restart()?;
-        Ok(vec![SttEvent::SpeechEnded])
+        if self.state == State::Dictating {
+            events.push(SttEvent::DictationFailed {
+                generation: self.generation.current(),
+            });
+        }
+        Ok(events)
     }
 
     /// Changes what the models listen for. Speech in progress is heard again.
@@ -357,6 +375,7 @@ impl Listener {
             en: en.wait()?,
             command_start: 0,
             needed: Duration::ZERO,
+            dictation_stop: None,
         };
         if self.wake_word
             && let Some(wake_len) = self.wake_words(&heard.es)
@@ -393,8 +412,58 @@ impl Listener {
                 };
             }
         }
+        if self.state == State::Dictating {
+            heard.dictation_stop = self.dictation_stop(phrase, &heard);
+            heard.needed = if heard.dictation_stop.is_some() {
+                Duration::ZERO
+            } else {
+                DICTATION_SILENCE
+            };
+            return Ok(heard);
+        }
         heard.needed = self.silence_needed(&heard);
         Ok(heard)
+    }
+
+    /// Finds `para` or `stop` only when it spans the whole voiced utterance; the
+    /// same word inside a sentence is text and is sent to the cloud.
+    fn dictation_stop(&self, phrase: &Phrase, heard: &Heard) -> Option<(Lang, String, f32)> {
+        let candidates = [(Lang::Es, "para", &heard.es), (Lang::En, "stop", &heard.en)];
+        // Allowed slack at either end of the word for Vosk's word timing.
+        let margin = SAMPLE_RATE as usize * 180 / 1000;
+        for (lang, expected, words) in candidates {
+            let real: Vec<&Word> = words
+                .iter()
+                .filter(|word| !word.text.is_empty() && word.text != "[unk]")
+                .collect();
+            if real.len() != 1 {
+                continue;
+            }
+            let word = real[0];
+            if word.text != expected || word.confidence < self.min_confidence {
+                continue;
+            }
+            let starts_ok = word.start <= phrase.voice_start.saturating_add(margin);
+            let ends_ok = word.end.saturating_add(margin) >= phrase.voiced_end;
+            if !starts_ok || !ends_ok {
+                continue;
+            }
+            // Confirm with an unrestricted pass that there are no other words.
+            let decoder = match lang {
+                Lang::Es => &self.es,
+                Lang::En => &self.en,
+            };
+            let free = decoder.decode(&phrase.audio, true).ok()?.wait().ok()?;
+            let free_words: Vec<&str> = free
+                .iter()
+                .map(|word| word.text.as_str())
+                .filter(|text| !text.is_empty() && *text != "[unk]")
+                .collect();
+            if free_words == [expected] {
+                return Some((lang, expected.to_owned(), word.confidence));
+            }
+        }
+        None
     }
 
     /// How long to wait for more speech after these words.
@@ -437,6 +506,33 @@ impl Listener {
         events: &mut Vec<SttEvent>,
     ) -> Result<(), SttError> {
         let silence_confirmed = Instant::now();
+        if self.state == State::Dictating {
+            if let Some((lang, text, confidence)) = heard.dictation_stop {
+                events.push(SttEvent::Heard {
+                    id: CommandId::next(),
+                    generation: phrase.generation,
+                    candidates: vec![Recognition {
+                        text: Spoken(text),
+                        confidence,
+                        lang,
+                        engine: vosk::engine(lang),
+                    }],
+                    times: SpeechTimes {
+                        speech_end: phrase.speech_end,
+                        silence_confirmed,
+                        stt_done: Instant::now(),
+                    },
+                });
+            } else if self.generation.is_current(phrase.generation) {
+                let end = phrase.voiced_end.min(phrase.audio.len()).max(1);
+                events.push(SttEvent::DictationAudio {
+                    id: CommandId::next(),
+                    generation: phrase.generation,
+                    audio: Audio(phrase.audio[..end].to_vec()),
+                });
+            }
+            return Ok(());
+        }
         if heard.wake {
             // A cancel changes the generation, so a wake word heard before it
             // must not reactivate listening or run its joined command.

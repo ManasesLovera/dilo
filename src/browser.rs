@@ -62,6 +62,22 @@ const REFUSED: u8 = 2;
 /// Exit status for wrong usage.
 pub const BAD_USAGE: u8 = 2;
 
+/// Whether an X11 window class is Chrome (any channel or Chromium build).
+pub fn is_chrome_class(class: &str) -> bool {
+    matches!(
+        class.trim().to_ascii_lowercase().as_str(),
+        "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "chromium"
+            | "chromium-browser"
+            | "chrome"
+            | "chrome_for_testing"
+            | "chromium_for_testing"
+    )
+}
+
 /// Socket path within the runtime directory.
 pub fn socket_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("dilo").join("browser.sock")

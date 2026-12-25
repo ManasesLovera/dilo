@@ -66,6 +66,8 @@ pub struct Core {
     speaking: bool,
     /// The state to return to when dictation ends.
     after_dictation: State,
+    /// The X11 window focused when dictation started; text is typed only there.
+    dictation_window: Option<u64>,
     labels: Vec<Label>,
     /// The active window, sent by the X11 thread, for scans and grid fallback.
     window: Option<ActiveWindowInfo>,
@@ -95,6 +97,7 @@ impl Core {
             labels_deadline: None,
             speaking: false,
             after_dictation: State::Idle,
+            dictation_window: None,
             labels: Vec::new(),
             window: None,
             overlay_visible: false,
@@ -200,11 +203,32 @@ impl Core {
                 generation,
                 scan,
                 labels,
+                browser,
             }) => {
                 let wanted = self.scan_pending && scan == self.scans;
                 if wanted && self.generation.is_current(generation) {
                     self.scan_pending = false;
                     self.scan_id = None;
+                    if browser && !labels.is_empty() {
+                        // The extension drew these itself; keep the overlay hidden and
+                        // remember the targets for `click <number>`.
+                        self.labels = labels;
+                        self.overlay_visible = false;
+                        self.labels_deadline = None;
+                        let numbers = self.labels.iter().map(|label| label.number).collect();
+                        out.push(Action::Stt(SttRequest::SetLabels(numbers)));
+                        out.push(Action::Finished {
+                            id,
+                            outcome: Outcome::Labels {
+                                count: self.labels.len(),
+                            },
+                        });
+                        self.set_state(self.state, now, &mut out);
+                        if self.state == State::Idle && !self.labels.is_empty() {
+                            self.labels_deadline = Some(now + self.timeout);
+                        }
+                        return out;
+                    }
                     let (labels, notice) = if labels.is_empty() {
                         match self.window.as_ref() {
                             Some(window) if is_terminal_class(&window.class) => {
@@ -239,10 +263,36 @@ impl Core {
                 text,
             }) => {
                 if self.dictating(generation) {
+                    let window = self.dictation_window;
                     self.set_state(self.after_dictation, now, &mut out);
                     out.push(match text.and_then(|text| command::typable(&text.0)) {
-                        Some(text) => perform(id, generation, Input::Type(text)),
+                        Some(text) => perform(id, generation, Input::TypeInWindow { text, window }),
                         None => rejected(id, Rejection::DictationFailed),
+                    });
+                }
+            }
+            Event::Io(IoEvent::DictationUnavailable { generation, notice }) => {
+                if self.dictating(generation) {
+                    self.dictation_unavailable(notice, now, &mut out);
+                }
+            }
+            Event::Io(IoEvent::BrowserActivated { id, generation, ok }) => {
+                if self.generation.is_current(generation) {
+                    out.push(if ok {
+                        Action::Finished {
+                            id,
+                            outcome: Outcome::Clicked,
+                        }
+                    } else {
+                        Action::Rejected {
+                            id,
+                            reason: Rejection::ClickFailed,
+                        }
+                    });
+                } else {
+                    out.push(Action::Cancelled {
+                        id,
+                        reason: Rejection::Stale,
                     });
                 }
             }
@@ -378,31 +428,38 @@ impl Core {
                     out.push(rejected(id, Rejection::UnknownLabel));
                     return;
                 };
-                // Hidden first, so the click cannot hit the overlay's own redraw.
-                self.forget_labels(out);
                 match label.target {
-                    Target::Point => {
-                        let (x, y) = label.rect.center();
-                        Some(Input::Click { x, y })
-                    }
-                    Target::Zoom { level } => {
-                        let scan = self.next_scan(id, out);
-                        out.push(Action::Io(IoRequest::ZoomGrid {
-                            id,
-                            generation,
-                            scan,
-                            area: label.rect,
-                            level,
-                        }));
-                        None
-                    }
                     Target::Browser { element } => {
+                        // The extension clears its own labels when it activates.
+                        self.forget_labels_keep_browser(out);
                         out.push(Action::Io(IoRequest::Activate {
                             id,
                             generation,
                             element,
                         }));
                         None
+                    }
+                    target => {
+                        // Hidden first, so the click cannot hit the overlay's own redraw.
+                        self.forget_labels(out);
+                        match target {
+                            Target::Point => {
+                                let (x, y) = label.rect.center();
+                                Some(Input::Click { x, y })
+                            }
+                            Target::Zoom { level } => {
+                                let scan = self.next_scan(id, out);
+                                out.push(Action::Io(IoRequest::ZoomGrid {
+                                    id,
+                                    generation,
+                                    scan,
+                                    area: label.rect,
+                                    level,
+                                }));
+                                None
+                            }
+                            Target::Browser { .. } => None,
+                        }
                     }
                 }
             }
@@ -427,8 +484,10 @@ impl Core {
                     }
                     Command::Dictation => {
                         self.after_dictation = self.state;
+                        self.dictation_window = self.window.as_ref().map(|window| window.window);
                         self.set_state(State::Dictating, now, out);
                         out.push(Action::Stt(SttRequest::StartDictation { generation }));
+                        out.push(Action::Io(IoRequest::PrepareDictation { generation }));
                         return;
                     }
                     Command::Labels | Command::Click(_) | Command::Stop => None,
@@ -453,6 +512,27 @@ impl Core {
         self.set_state(State::Idle, now, out);
     }
 
+    /// Leaves dictation with a fixed notice; local commands keep working.
+    fn dictation_unavailable(&mut self, notice: Notice, now: Instant, out: &mut Vec<Action>) {
+        self.generation.cancel();
+        self.abandon_scan(out);
+        self.labels.clear();
+        self.overlay_visible = true;
+        self.labels_deadline = None;
+        let generation = self.generation.current();
+        out.push(Action::X11(X11Request::ShowLabels {
+            id: CommandId::next(),
+            generation,
+            labels: Vec::new(),
+            notice: Some(notice),
+        }));
+        out.push(Action::Stt(SttRequest::SetLabels(Vec::new())));
+        self.set_state(self.after_dictation, now, out);
+        if self.state == State::Idle {
+            self.labels_deadline = Some(now + self.timeout);
+        }
+    }
+
     /// Enters `state`, restarting the listening timeout unless the user is speaking.
     fn set_state(&mut self, state: State, now: Instant, out: &mut Vec<Action>) {
         let listening = state == State::Listening;
@@ -470,13 +550,30 @@ impl Core {
 
     /// Hides the labels and ignores any scan in progress.
     fn forget_labels(&mut self, out: &mut Vec<Action>) {
+        self.forget_labels_with(out, true);
+    }
+
+    /// Like [`Core::forget_labels`], but leaves the browser labels to be cleared
+    /// by the extension itself, as its own activation does.
+    fn forget_labels_keep_browser(&mut self, out: &mut Vec<Action>) {
+        self.forget_labels_with(out, false);
+    }
+
+    fn forget_labels_with(&mut self, out: &mut Vec<Action>, clear_browser: bool) {
         self.abandon_scan(out);
         self.labels_deadline = None;
+        let browser = self
+            .labels
+            .iter()
+            .any(|label| matches!(label.target, Target::Browser { .. }));
         if self.overlay_visible || !self.labels.is_empty() {
             self.labels.clear();
             self.overlay_visible = false;
             out.push(Action::X11(X11Request::HideLabels));
             out.push(Action::Stt(SttRequest::SetLabels(Vec::new())));
+            if clear_browser && browser {
+                out.push(Action::Io(IoRequest::ClearBrowser));
+            }
         }
     }
 

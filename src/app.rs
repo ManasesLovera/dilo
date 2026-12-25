@@ -2,7 +2,7 @@
 //! the typed-command socket, the tray and clean shutdown.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     env,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -35,6 +35,7 @@ use x11rb::{
 
 use crate::{
     audio::{Capture, Status as AudioStatus},
+    browser,
     command::Tab,
     config::{Chord, Config},
     core::{Core, Generation},
@@ -46,7 +47,10 @@ use crate::{
         Spoken, SttEvent, SttRequest, X11Event, X11Request,
     },
     metrics::{CommandId, Metrics, Step},
-    stt::{self, Listener},
+    stt::{
+        self, Listener,
+        openrouter::{OpenRouterClient, OpenRouterConfig, OpenRouterError},
+    },
     tray::{self, TrayHandle},
     typed::{self, KeyLayout},
     x11::{self, X11, input::Input as X11Input, overlay::Overlay},
@@ -98,6 +102,16 @@ fn run_inner(config: Config) -> Result<(), String> {
         path: ipc::command_socket_path(&runtime_dir),
     };
 
+    let browser_connected = Arc::new(AtomicBool::new(false));
+    let (browser_tx, browser_rx) = mpsc::channel::<BrowserTask>();
+    let browser_server = match browser::Server::bind(&runtime_dir) {
+        Ok(server) => Some(server),
+        Err(error) => {
+            eprintln!("dilo: browser link unavailable: {error}");
+            None
+        }
+    };
+
     // The runtime handles SIGINT/SIGTERM and restores the keyboard map when the
     // X11 thread drops its Input.
     x11::input::defer_signal_exit();
@@ -136,6 +150,20 @@ fn run_inner(config: Config) -> Result<(), String> {
         }
     }
 
+    let browser_incoming = incoming_tx.clone();
+    let browser_connected_thread = browser_connected.clone();
+    let browser_handle = thread::Builder::new()
+        .name("dilo-browser".into())
+        .spawn(move || {
+            browser_thread(
+                browser_server,
+                browser_rx,
+                browser_incoming,
+                browser_connected_thread,
+            );
+        })
+        .map_err(|error| format!("cannot spawn browser thread: {error}"))?;
+
     let tray_quit = incoming_tx.clone();
     let tray: Option<TrayHandle> = match tray::spawn(move || {
         let _ = tray_quit.send(Incoming::Quit);
@@ -150,6 +178,8 @@ fn run_inner(config: Config) -> Result<(), String> {
     let (io_ready_tx, io_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let io_incoming = incoming_tx.clone();
     let io_generation = generation.clone();
+    let io_browser_tx = browser_tx;
+    let io_browser_connected = browser_connected.clone();
     let io_handle = thread::Builder::new()
         .name("dilo-io".into())
         .spawn(move || {
@@ -160,6 +190,8 @@ fn run_inner(config: Config) -> Result<(), String> {
                 tray,
                 io_ready_tx,
                 io_generation,
+                io_browser_tx,
+                io_browser_connected,
             );
         })
         .map_err(|error| format!("cannot spawn IO thread: {error}"))?;
@@ -169,12 +201,14 @@ fn run_inner(config: Config) -> Result<(), String> {
             drop(x11_tx);
             let _ = x11_handle.join();
             let _ = io_handle.join();
+            let _ = browser_handle.join();
             return Err(error);
         }
         Err(_) => {
             drop(x11_tx);
             let _ = x11_handle.join();
             let _ = io_handle.join();
+            let _ = browser_handle.join();
             return Err("IO thread stopped before it was ready".into());
         }
     }
@@ -276,6 +310,7 @@ fn run_inner(config: Config) -> Result<(), String> {
     drop(stt_tx);
     let _ = x11_handle.join();
     let _ = io_handle.join();
+    let _ = browser_handle.join();
     let _ = stt_handle.join();
     let _ = signal_handle;
 
@@ -345,6 +380,11 @@ fn route_actions(
                     X11Request::ShowLabels {
                         id, labels, notice, ..
                     } => {
+                        if let Some(notice) = *notice
+                            && notice.is_dictation()
+                        {
+                            eprintln!("dilo: {}", notice.text());
+                        }
                         metrics.mark(*id, Step::ActionSent, now);
                         let kind = pending.get(id).map_or("labels", |item| item.kind);
                         let outcome = if let Some(notice) = *notice {
@@ -416,12 +456,12 @@ fn route_actions(
                     }
                     IoRequest::Activate { id, .. } => {
                         metrics.mark(*id, Step::ActionSent, now);
-                        let kind = pending.get(id).map_or("click", |item| item.kind);
-                        pending.remove(id);
-                        metrics.set_result(*id, "ok");
-                        send_complete(io_tx, *id, Outcome::Executed(kind));
                     }
-                    IoRequest::Status(_) | IoRequest::Complete { .. } | IoRequest::Cancel => {}
+                    IoRequest::ClearBrowser
+                    | IoRequest::PrepareDictation { .. }
+                    | IoRequest::Status(_)
+                    | IoRequest::Complete { .. }
+                    | IoRequest::Cancel => {}
                 }
                 let _ = io_tx.send(request);
             }
@@ -444,6 +484,373 @@ fn route_actions(
 
 fn send_complete(io_tx: &tokio_mpsc::UnboundedSender<IoRequest>, id: CommandId, outcome: Outcome) {
     let _ = io_tx.send(IoRequest::Complete { id, outcome });
+}
+
+// ---------------------------------------------------------------------------
+// Browser link thread
+
+/// How long to wait for the extension to paint labels before falling back to the grid.
+const BROWSER_LABEL_TIMEOUT: Duration = Duration::from_millis(1200);
+/// How long to wait for an activation answer.
+const BROWSER_ACTIVATE_TIMEOUT: Duration = Duration::from_millis(1000);
+
+enum BrowserTask {
+    Labels {
+        id: CommandId,
+        generation: u64,
+        scan: u64,
+    },
+    Activate {
+        id: CommandId,
+        generation: u64,
+        element: u64,
+    },
+    Clear,
+    Cancel,
+}
+
+enum BrowserWait {
+    Labels {
+        id: CommandId,
+        generation: u64,
+        scan: u64,
+    },
+    Activate {
+        id: CommandId,
+        generation: u64,
+    },
+}
+
+struct PendingBrowser {
+    request_id: u64,
+    wait: BrowserWait,
+    deadline: Instant,
+}
+
+fn send_io(incoming: &Sender<Incoming>, event: IoEvent) {
+    let _ = incoming.send(Incoming::Core(CoreEvent::Io(event)));
+}
+
+fn send_scanned(
+    incoming: &Sender<Incoming>,
+    id: CommandId,
+    generation: u64,
+    scan: u64,
+    labels: Vec<Label>,
+    browser: bool,
+) {
+    send_io(
+        incoming,
+        IoEvent::Scanned {
+            id,
+            generation,
+            scan,
+            labels,
+            browser,
+        },
+    );
+}
+
+fn fail_browser_wait(wait: BrowserWait, incoming: &Sender<Incoming>) {
+    match wait {
+        BrowserWait::Labels {
+            id,
+            generation,
+            scan,
+        } => send_scanned(incoming, id, generation, scan, Vec::new(), true),
+        BrowserWait::Activate { id, generation } => send_io(
+            incoming,
+            IoEvent::BrowserActivated {
+                id,
+                generation,
+                ok: false,
+            },
+        ),
+    }
+}
+
+fn fail_browser_task(task: BrowserTask, incoming: &Sender<Incoming>) {
+    match task {
+        BrowserTask::Labels {
+            id,
+            generation,
+            scan,
+        } => send_scanned(incoming, id, generation, scan, Vec::new(), true),
+        BrowserTask::Activate {
+            id,
+            generation,
+            element: _,
+        } => send_io(
+            incoming,
+            IoEvent::BrowserActivated {
+                id,
+                generation,
+                ok: false,
+            },
+        ),
+        BrowserTask::Clear | BrowserTask::Cancel => {}
+    }
+}
+
+fn browser_labels(labels: Vec<browser::Label>) -> Vec<Label> {
+    labels
+        .into_iter()
+        .map(|label| Label {
+            number: label.n,
+            rect: crate::labels::Rect {
+                x: label.x,
+                y: label.y,
+                width: label.w,
+                height: label.h,
+            },
+            target: Target::Browser {
+                element: u64::from(label.n),
+            },
+        })
+        .collect()
+}
+
+fn browser_thread(
+    server: Option<browser::Server>,
+    tasks: mpsc::Receiver<BrowserTask>,
+    incoming: Sender<Incoming>,
+    connected: Arc<AtomicBool>,
+) {
+    let Some(server) = server else {
+        return;
+    };
+    let mut connection: Option<browser::Connection> = None;
+    let mut waiting: Option<PendingBrowser> = None;
+    let mut deferred: VecDeque<BrowserTask> = VecDeque::new();
+    let mut stopping = false;
+    while !stopping {
+        if connection.is_none() {
+            match server.accept(Duration::from_millis(20)) {
+                Ok(Some(new_connection)) => {
+                    connection = Some(new_connection);
+                    connected.store(true, Ordering::Release);
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => {
+                    eprintln!("dilo: browser link error: {error}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        loop {
+            match tasks.try_recv() {
+                Ok(BrowserTask::Clear) => {
+                    if let Some(conn) = connection.as_mut() {
+                        let _ = conn.request(browser::Request::Clear);
+                    }
+                }
+                Ok(BrowserTask::Cancel) => {
+                    if let Some(conn) = connection.as_mut() {
+                        let _ = conn.request(browser::Request::Clear);
+                    }
+                    waiting = None;
+                    deferred.clear();
+                }
+                Ok(task) => deferred.push_back(task),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    stopping = true;
+                    break;
+                }
+            }
+        }
+        if stopping {
+            break;
+        }
+        if connection.is_none() {
+            connected.store(false, Ordering::Release);
+            waiting = None;
+            while let Some(task) = deferred.pop_front() {
+                fail_browser_task(task, &incoming);
+            }
+            continue;
+        }
+        let mut disconnected = false;
+        if waiting.is_none()
+            && let Some(task) = deferred.pop_front()
+        {
+            let conn = connection.as_mut().expect("connection checked above");
+            match task {
+                BrowserTask::Labels {
+                    id,
+                    generation,
+                    scan,
+                } => match conn.request(browser::Request::Labels) {
+                    Ok(request_id) => {
+                        waiting = Some(PendingBrowser {
+                            request_id,
+                            wait: BrowserWait::Labels {
+                                id,
+                                generation,
+                                scan,
+                            },
+                            deadline: Instant::now() + BROWSER_LABEL_TIMEOUT,
+                        });
+                    }
+                    Err(_) => {
+                        disconnected = true;
+                        send_scanned(&incoming, id, generation, scan, Vec::new(), true);
+                    }
+                },
+                BrowserTask::Activate {
+                    id,
+                    generation,
+                    element,
+                } => match conn.request(browser::Request::Activate {
+                    n: u32::try_from(element).unwrap_or(u32::MAX),
+                }) {
+                    Ok(request_id) => {
+                        waiting = Some(PendingBrowser {
+                            request_id,
+                            wait: BrowserWait::Activate { id, generation },
+                            deadline: Instant::now() + BROWSER_ACTIVATE_TIMEOUT,
+                        });
+                    }
+                    Err(_) => {
+                        disconnected = true;
+                        send_io(
+                            &incoming,
+                            IoEvent::BrowserActivated {
+                                id,
+                                generation,
+                                ok: false,
+                            },
+                        );
+                    }
+                },
+                BrowserTask::Clear | BrowserTask::Cancel => {}
+            }
+        }
+        if disconnected {
+            connected.store(false, Ordering::Release);
+            connection = None;
+            continue;
+        }
+        if let Some(pending) = waiting.take() {
+            if Instant::now() >= pending.deadline {
+                fail_browser_wait(pending.wait, &incoming);
+                continue;
+            }
+            if let Some(conn) = connection.as_mut() {
+                let slice = pending
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20));
+                match conn.wait_for(pending.request_id, slice, |_| {}) {
+                    Ok(Some(message)) => match (pending.wait, message.body) {
+                        (
+                            BrowserWait::Labels {
+                                id,
+                                generation,
+                                scan,
+                            },
+                            browser::Response::Labeled { labels, .. },
+                        ) => {
+                            send_scanned(
+                                &incoming,
+                                id,
+                                generation,
+                                scan,
+                                browser_labels(labels),
+                                true,
+                            );
+                        }
+                        (
+                            BrowserWait::Labels {
+                                id,
+                                generation,
+                                scan,
+                            },
+                            _,
+                        ) => send_scanned(&incoming, id, generation, scan, Vec::new(), true),
+                        (
+                            BrowserWait::Activate { id, generation },
+                            browser::Response::Activated { ok, .. },
+                        ) => send_io(&incoming, IoEvent::BrowserActivated { id, generation, ok }),
+                        (BrowserWait::Activate { id, generation }, _) => send_io(
+                            &incoming,
+                            IoEvent::BrowserActivated {
+                                id,
+                                generation,
+                                ok: false,
+                            },
+                        ),
+                    },
+                    Ok(None) => {
+                        if conn.is_open() {
+                            waiting = Some(pending);
+                        } else {
+                            fail_browser_wait(pending.wait, &incoming);
+                            disconnected = true;
+                        }
+                    }
+                    Err(_) => {
+                        fail_browser_wait(pending.wait, &incoming);
+                        disconnected = true;
+                    }
+                }
+            }
+            if disconnected {
+                connected.store(false, Ordering::Release);
+                connection = None;
+            }
+        } else if let Some(conn) = connection.as_mut() {
+            match conn.response(Duration::from_millis(20)) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    connected.store(false, Ordering::Release);
+                    connection = None;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => {
+                    connected.store(false, Ordering::Release);
+                    connection = None;
+                }
+            }
+        }
+    }
+    if let Some(conn) = connection.take() {
+        drop(conn);
+    }
+    connected.store(false, Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------
+// Dictation state in the IO thread
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmStatus {
+    Pending,
+    Ready,
+    Failed,
+}
+
+struct DictationSession {
+    generation: u64,
+    client: Arc<OpenRouterClient>,
+    status: tokio::sync::watch::Receiver<WarmStatus>,
+    warm_task: tokio::task::JoinHandle<()>,
+    transcribe_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn dictation_notice(error: &OpenRouterError) -> Notice {
+    match error {
+        OpenRouterError::MissingKey => Notice::DictationNoKey,
+        OpenRouterError::DailyCapExceeded { .. } => Notice::DictationCap,
+        OpenRouterError::NoNetwork | OpenRouterError::Timeout => Notice::DictationNoNetwork,
+        OpenRouterError::HttpError { status: 401 | 403 } => Notice::DictationNoKey,
+        _ => Notice::DictationFailed,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +934,7 @@ struct ClientRequest {
     reply: oneshot::Sender<Reply>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn io_thread(
     listener: std::os::unix::net::UnixListener,
     requests: tokio_mpsc::UnboundedReceiver<IoRequest>,
@@ -534,6 +942,8 @@ fn io_thread(
     tray: Option<TrayHandle>,
     ready: SyncSender<Result<(), String>>,
     generation: Generation,
+    browser_tx: Sender<BrowserTask>,
+    browser_connected: Arc<AtomicBool>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -572,6 +982,7 @@ fn io_thread(
         let mut pending_clients: HashMap<CommandId, oneshot::Sender<Reply>> = HashMap::new();
         let mut scans: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut requests = requests;
+        let mut dictation: Option<DictationSession> = None;
 
         loop {
             tokio::select! {
@@ -580,32 +991,83 @@ fn io_thread(
                     let Some(request) = request else { break };
                     match request {
                         IoRequest::Scan { id, generation, scan, window } => {
-                            scans.retain(|handle| !handle.is_finished());
-                            let scanner = scanner.clone();
-                            let incoming = incoming.clone();
-                            let handle = tokio::spawn(async move {
-                                let labels = match (scanner, window) {
-                                    (Some(scanner), Some(window)) => {
-                                        let active = crate::labels::atspi::ActiveWindow {
-                                            pid: window.pid,
-                                            class: window.class,
-                                            geometry: window.geometry,
-                                        };
-                                        let mut guard = scanner.lock().await;
-                                        guard.scan(active).await.labels
+                            if window
+                                .as_ref()
+                                .is_some_and(|window| browser::is_chrome_class(&window.class))
+                            {
+                                // Chrome pages use the extension when it is connected;
+                                // otherwise (or if it returns nothing) core falls back to
+                                // the grid.
+                                if browser_connected.load(Ordering::Acquire) {
+                                    if browser_tx
+                                        .send(BrowserTask::Labels {
+                                            id,
+                                            generation,
+                                            scan,
+                                        })
+                                        .is_err()
+                                    {
+                                        let _ = incoming.send(Incoming::Core(CoreEvent::Io(
+                                            IoEvent::Scanned {
+                                                id,
+                                                generation,
+                                                scan,
+                                                labels: Vec::new(),
+                                                browser: false,
+                                            },
+                                        )));
                                     }
-                                    _ => Vec::new(),
-                                };
-                                let _ = incoming.send(Incoming::Core(CoreEvent::Io(
-                                    IoEvent::Scanned { id, generation, scan, labels },
-                                )));
-                            });
-                            scans.push(handle);
+                                } else {
+                                    let _ = incoming.send(Incoming::Core(CoreEvent::Io(
+                                        IoEvent::Scanned {
+                                            id,
+                                            generation,
+                                            scan,
+                                            labels: Vec::new(),
+                                            browser: false,
+                                        },
+                                    )));
+                                }
+                            } else {
+                                scans.retain(|handle| !handle.is_finished());
+                                let scanner = scanner.clone();
+                                let incoming = incoming.clone();
+                                let handle = tokio::spawn(async move {
+                                    let labels = match (scanner, window) {
+                                        (Some(scanner), Some(window)) => {
+                                            let active = crate::labels::atspi::ActiveWindow {
+                                                pid: window.pid,
+                                                class: window.class,
+                                                geometry: window.geometry,
+                                            };
+                                            let mut guard = scanner.lock().await;
+                                            guard.scan(active).await.labels
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    let _ = incoming.send(Incoming::Core(CoreEvent::Io(
+                                        IoEvent::Scanned {
+                                            id,
+                                            generation,
+                                            scan,
+                                            labels,
+                                            browser: false,
+                                        },
+                                    )));
+                                });
+                                scans.push(handle);
+                            }
                         }
                         IoRequest::ZoomGrid { id, generation, scan, area, level } => {
                             let labels = grid::cells(area, level);
                             let _ = incoming.send(Incoming::Core(CoreEvent::Io(
-                                IoEvent::Scanned { id, generation, scan, labels },
+                                IoEvent::Scanned {
+                                    id,
+                                    generation,
+                                    scan,
+                                    labels,
+                                    browser: false,
+                                },
                             )));
                         }
                         IoRequest::Open { argv, .. } => {
@@ -644,11 +1106,156 @@ fn io_thread(
                                 )));
                             });
                         }
-                        IoRequest::Activate { .. } => {}
-                        IoRequest::Transcribe { id, generation, .. } => {
-                            let _ = incoming.send(Incoming::Core(CoreEvent::Io(
-                                IoEvent::Transcribed { id, generation, text: None },
-                            )));
+                        IoRequest::ClearBrowser => {
+                            let _ = browser_tx.send(BrowserTask::Clear);
+                        }
+                        IoRequest::Activate {
+                            id,
+                            generation,
+                            element,
+                        } => {
+                            if !browser_connected.load(Ordering::Acquire)
+                                || browser_tx
+                                    .send(BrowserTask::Activate {
+                                        id,
+                                        generation,
+                                        element,
+                                    })
+                                    .is_err()
+                            {
+                                let _ = incoming.send(Incoming::Core(CoreEvent::Io(
+                                    IoEvent::BrowserActivated {
+                                        id,
+                                        generation,
+                                        ok: false,
+                                    },
+                                )));
+                            }
+                        }
+                        IoRequest::PrepareDictation { generation } => {
+                            if let Some(old) = dictation.take() {
+                                old.warm_task.abort();
+                                if let Some(task) = old.transcribe_task {
+                                    task.abort();
+                                }
+                            }
+                            let config = OpenRouterConfig::from_env();
+                            let cap = config.daily_cap_usd;
+                            match OpenRouterClient::from_env(config) {
+                                Err(error) => {
+                                    let _ = incoming.send(Incoming::Core(CoreEvent::Io(
+                                        IoEvent::DictationUnavailable {
+                                            generation,
+                                            notice: dictation_notice(&error),
+                                        },
+                                    )));
+                                }
+                                Ok(client) => {
+                                    let capped = client
+                                        .today_usage()
+                                        .is_ok_and(|usage| usage.cost_usd >= cap - 1e-12);
+                                    if capped {
+                                        let _ = incoming.send(Incoming::Core(CoreEvent::Io(
+                                            IoEvent::DictationUnavailable {
+                                                generation,
+                                                notice: Notice::DictationCap,
+                                            },
+                                        )));
+                                        continue;
+                                    }
+                                    let client = Arc::new(client);
+                                    let (status_tx, status_rx) =
+                                        tokio::sync::watch::channel(WarmStatus::Pending);
+                                    let incoming_warm = incoming.clone();
+                                    let client_warm = client.clone();
+                                    let warm_task = tokio::spawn(async move {
+                                        let status = match client_warm.warm_up().await {
+                                            Ok(()) => WarmStatus::Ready,
+                                            Err(error) => {
+                                                let _ = incoming_warm.send(Incoming::Core(
+                                                    CoreEvent::Io(
+                                                        IoEvent::DictationUnavailable {
+                                                            generation,
+                                                            notice: dictation_notice(&error),
+                                                        },
+                                                    ),
+                                                ));
+                                                WarmStatus::Failed
+                                            }
+                                        };
+                                        let _ = status_tx.send(status);
+                                    });
+                                    dictation = Some(DictationSession {
+                                        generation,
+                                        client,
+                                        status: status_rx,
+                                        warm_task,
+                                        transcribe_task: None,
+                                    });
+                                }
+                            }
+                        }
+                        IoRequest::Transcribe {
+                            id,
+                            generation,
+                            audio,
+                        } => {
+                            let matching = dictation
+                                .as_mut()
+                                .filter(|session| session.generation == generation);
+                            if let Some(session) = matching {
+                                if let Some(old) = session.transcribe_task.take() {
+                                    old.abort();
+                                }
+                                let client = session.client.clone();
+                                let mut status = session.status.clone();
+                                let incoming_task = incoming.clone();
+                                let samples = audio.0;
+                                let task = tokio::spawn(async move {
+                                    let ready = loop {
+                                        let current = *status.borrow_and_update();
+                                        match current {
+                                            WarmStatus::Pending => {
+                                                if status.changed().await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            WarmStatus::Ready => break true,
+                                            WarmStatus::Failed => break false,
+                                        }
+                                    };
+                                    if !ready {
+                                        return;
+                                    }
+                                    match client.transcribe_audio(&samples).await {
+                                        Ok(transcript) => {
+                                            let _ = incoming_task.send(Incoming::Core(
+                                                CoreEvent::Io(IoEvent::Transcribed {
+                                                    id,
+                                                    generation,
+                                                    text: Some(transcript.text),
+                                                }),
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            let _ = incoming_task.send(Incoming::Core(
+                                                CoreEvent::Io(IoEvent::DictationUnavailable {
+                                                    generation,
+                                                    notice: dictation_notice(&error),
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                });
+                                session.transcribe_task = Some(task);
+                            } else {
+                                let _ = incoming.send(Incoming::Core(CoreEvent::Io(
+                                    IoEvent::DictationUnavailable {
+                                        generation,
+                                        notice: Notice::DictationFailed,
+                                    },
+                                )));
+                            }
                         }
                         IoRequest::Status(state) => {
                             if let Some(handle) = &tray {
@@ -670,6 +1277,13 @@ fn io_thread(
                             for handle in scans.drain(..) {
                                 handle.abort();
                             }
+                            if let Some(session) = dictation.take() {
+                                session.warm_task.abort();
+                                if let Some(task) = session.transcribe_task {
+                                    task.abort();
+                                }
+                            }
+                            let _ = browser_tx.send(BrowserTask::Cancel);
                         }
                     }
                 }
@@ -889,6 +1503,7 @@ fn window_context(x: &X11) -> (ActiveWindowInfo, x11rb::protocol::xproto::Window
                 pid,
                 class: info.class,
                 geometry: info.geometry,
+                window: u64::from(id),
             },
             id,
         );
@@ -910,6 +1525,7 @@ fn window_context(x: &X11) -> (ActiveWindowInfo, x11rb::protocol::xproto::Window
             pid: 0,
             class: String::new(),
             geometry,
+            window: u64::from(x.root),
         },
         x.root,
     )
@@ -1124,6 +1740,16 @@ fn perform_input(
         Input::Type(text) => {
             return match input.type_text(&text.0, generation, request_generation, ui.active_window)
             {
+                Ok(true) => PerformOutcome::Done,
+                Ok(false) => PerformOutcome::Cancelled,
+                Err(error) => PerformOutcome::Failed(error.to_string()),
+            };
+        }
+        Input::TypeInWindow { text, window } => {
+            let expected = window
+                .and_then(|window| u32::try_from(window).ok())
+                .unwrap_or(ui.active_window);
+            return match input.type_text(&text.0, generation, request_generation, expected) {
                 Ok(true) => PerformOutcome::Done,
                 Ok(false) => PerformOutcome::Cancelled,
                 Err(error) => PerformOutcome::Failed(error.to_string()),
