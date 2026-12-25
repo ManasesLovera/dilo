@@ -60,7 +60,7 @@ USB headset is saved as the default input but is unplugged.
 | 1 | Session type | **Done.** Wayland today; Xfce on X11 from M0 |
 | 2 | AT-SPI exposure | **Partial.** Chrome, Sideboard, Claude Desktop (login screen) and Zed checked on a private X server, section 9. Your everyday apps in Xfce, Ptyxis on X11 and Spotify remain |
 | 3 | Provider selection | **Documentation conflicts.** The API reference and speech-to-text guide list `order`, `only` and `ignore`. The transcription tutorial, updated 2026-09-24, says they are not applied. UNVERIFIED until a live call |
-| 4 | Vosk and Whisper latency, 20 commands | **Vosk done** with synthetic speech, section 9: speed passes, the wake word does not. Whisper waits for M5 |
+| 4 | Vosk and Whisper latency, 20 commands | **Vosk done** with synthetic speech, section 9: speed passes; the wake word and the choice between languages do not. Whisper waits for M5 |
 | 5 | Accuracy, 10 mixed phrases | **Postponed** until you want to record |
 | 6 | Crate maintenance | **Done.** Direct dependencies in section 4; audit of all of them in section 9 |
 
@@ -280,12 +280,12 @@ module and the rule becomes `deny` with a single exception.
   name. Commands and dictation can therefore change engine separately.
 - **Two languages:** the Spanish and English small models hear the same audio, each
   with its own restricted vocabulary. A phrase runs only if one model matches a whole
-  command. If both match different commands, nothing runs: M0 showed that confidence
-  cannot be compared between the models. Matches below a confidence floor (about 0.6,
-  to be tuned with your voice) are ignored first. The 160 ms of silence is fed to both
-  models before asking for the result. App names work in both languages through
-  aliases. Mixing inside one command, such as "clic seven", is not covered in the first
-  iteration.
+  command. `para` and `stop` win over any conflict, so a cancel is never swallowed. How
+  to choose when the models match other different commands is **open and must be
+  decided before M2**: M0 showed that neither comparing confidence nor running nothing
+  is good enough, section 9. The 160 ms of silence is fed to both models before asking
+  for the result. App names work in both languages through aliases. Mixing inside one
+  command, such as "clic seven", is not covered in the first iteration.
 - **Microphones:** Dilo follows the system default input and reconnects when a headset
   is plugged in or removed. A setting can pin one device. The silence threshold adapts
   to each microphone.
@@ -675,8 +675,9 @@ minimum charge per request would reduce this and is UNVERIFIED through OpenRoute
 
 ### Next step
 
-Start M1. Before M2, decide how to handle the wake word (section 9). The checks that
-need you to log in to the Xfce session are listed at the end of section 9.
+Start M1. Before M2, decide how to handle the wake word and how to choose between the
+two languages (section 9). The checks that need you to log in to the Xfce session are
+listed at the end of section 9.
 
 ## 9. M0 results
 
@@ -690,10 +691,12 @@ display at 1920x1080 with xfwm4, its own D-Bus and accessibility bus, and a temp
 | Finding | Effect on the design |
 | --- | --- |
 | **The wake word fails in continuous speech.** Said at normal speed as `dilo <command>`, "dilo" was lost | M2 cannot assume it works. See the wake word table below |
-| **Confidence cannot choose between languages.** For Spanish "clic treinta y dos", English returned "click twenty four" at 0.95 to 1.00 | Run nothing when both models give different valid commands, section 3 |
-| Spanish heard "clic treinta y dos" as "clic treinta y ocho" | A wrong click is possible. Test numbers first in the live test; the rule above blocks this case |
+| **The wake word also triggers on other words.** 3 of 10 unrelated phrases at speed 130 | The M2 limit of one false activation per hour is at risk |
+| **Choosing between the languages is open.** Confidence cannot be compared, and running nothing on disagreement blocked 32 of 85 correct Spanish numbers and 26 of 93 English ones | M2's targets (95% correct, no wrong command) are at serious risk. Decide before M2, see below |
+| Spanish heard "clic treinta y dos" as "clic treinta y ocho", one of 14 wrong Spanish numbers in 99 | Wrong clicks are possible. Test numbers first in the live test |
 | Chrome exposes 2 nodes and nothing to label without `--force-renderer-accessibility` | Start Chrome with the flag, or use the grid until the M4 extension |
 | Reading Chrome node by node took 168 ms and Sideboard 158 ms (Python), over the 120 ms cold budget | Use AT-SPI Collection where it exists (Chrome: 6 ms with positions). Sideboard has no Collection, so it needs a warm cache; a cold `etiquetas` there would miss the 200 ms total |
+| Overlay draw and upload p95 was 37 ms against a 35 ms budget, drawing only two rectangles | Real labels will cost more. Measure again in M1 |
 | Decode p95 was 47 ms against a 40 ms step budget | No change: end of speech to result is about 210 ms, under the 300 ms target |
 
 ### Speech: Vosk with synthetic speech
@@ -719,6 +722,23 @@ Recognition is not an accuracy result for your voice. With 160 ms of silence, En
 matched 20 of 20 and Spanish 17 of 20. The Spanish misses were "clic treinta y dos",
 "tab" (English caught it) and "abre chrome". Without the silence Spanish also lost
 "borra" and the "c" of "control c".
+
+### Choosing between the languages
+
+Method: `clic 1` to `clic 99` and `click 1` to `click 99`, one synthetic sample each,
+through both models with 160 ms of silence and a 0.6 confidence floor. The rule tested
+runs a number only when the models do not give different valid numbers.
+
+| Spoken | Right for its own model | Right under the rule | Correct but blocked | Wrong number accepted |
+| --- | --- | --- | --- | --- |
+| Spanish | 85 of 99 | 53 of 99 | 32 | 7 |
+| English | 93 of 99 | 67 of 99 | 26 | 4 |
+
+For example, Spanish "clic veinte" was heard correctly (0.98), but English returned
+"click ninety" (1.00). Comparing confidence fails too: for "clic treinta y dos",
+English returned "click twenty four" at 0.95 to 1.00. English "escape" was also heard
+by Spanish as "escribe" (0.82 to 0.96), a conflict if `escribe` counts as a command.
+No replacement rule has been measured.
 
 ### Missing words and aliases
 
@@ -749,10 +769,11 @@ Spanish model, 8 commands after "dilo", one pass each. "Joined" adds each whole
 | Speed 130, comma after "dilo" | 8 of 8 | 8 of 8 |
 
 A recognizer that knows only "dilo" heard it 0 of 8 times at speed 175 and 8 of 8 at
-130. "Digo que sí" was taken as "dilo". Synthetic speech may be the cause, so this is
-UNVERIFIED with your voice. Proposed for M2: joined phrases, then test with your voice.
-If that fails, you choose between a pause after "dilo", another wake word, or the
-hotkey only.
+130. At speed 130 it also heard "dilo" in 3 of 10 unrelated phrases: "digo que sí", "el
+hilo" and "hola mundo". This puts M2's limit of one false activation per hour at risk.
+Synthetic speech may be the cause, so this is UNVERIFIED with your voice. Proposed for
+M2: joined phrases, then test with your voice. If that fails, you choose between a pause
+after "dilo", another wake word, or the hotkey only.
 
 ### Overlay and typing
 
@@ -761,7 +782,7 @@ hotkey only.
 | ARGB transparency | Passed: 50% red over white read back as (255, 127, 127) |
 | Click-through, empty input region | Passed: a click under the overlay reached the button |
 | Focus and stacking | Passed: focus unchanged; stayed above a window raised later |
-| Full screen draw and upload, 50 runs | Median 22 ms, p95 32 ms, max 63 ms (budget 35 ms); up to 148 ms under load |
+| Full screen draw and upload of two rectangles, 50 runs | Median 22 ms, p95 37 ms (budget 35 ms: missed), max 63 ms; up to 148 ms in an earlier run under load |
 | `ñ á é í ó ú ü ¿ ¡` through XTEST, `us` layout | Exact, 9 spare key codes assigned |
 | Same with `latam` | Exact, 6 assigned; also exact with all 9 reassigned |
 
@@ -781,7 +802,7 @@ visible button, link, entry or similar.
 | App | Nodes / clickable | Node by node, median | Coordinates |
 | --- | --- | --- | --- |
 | Chrome 159, no flag | 2 / 0 | 2 ms | Nothing to click |
-| Chrome 159, flag | 255 / 47 | 168 ms; Collection 2 ms, 6 ms with positions | 30 of 30 page buttons clicked |
+| Chrome 159, flag | 255 / 47 | 168 ms; Collection 2 ms, 6 ms with positions | 30 of 30 page buttons clicked; an earlier run that waited 150 ms per click counted 15 |
 | Sideboard debug build `7accef6` | 54 / 7 | 158 to 177 ms; no Collection | "Export" click opened its menu |
 | Claude Desktop, login screen, no flag | 2 / 0 | 1 ms | Nothing to click |
 | Claude Desktop, login screen, flag | 38 / 5 | 24 ms; Collection 1 ms with positions | "Menu" click opened the menu |
