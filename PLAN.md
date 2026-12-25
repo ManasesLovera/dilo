@@ -1,7 +1,7 @@
 # Dilo implementation plan
 
-Status: waiting for approval. No application code has been written, nothing has been
-installed and no OpenRouter credit has been spent.
+Status: approved on 2026-12-25. The system packages are installed. Implementation runs
+as one pull request per task, and no OpenRouter credit has been spent.
 
 **UNVERIFIED** marks anything not confirmed on this laptop or in a primary source.
 Time budgets are design goals to measure, not results.
@@ -18,15 +18,49 @@ Checked on 2026-12-25.
 | Prefer Groq through provider selection | OpenRouter's own pages disagree on whether this endpoint applies it | Test in M0 before relying on it |
 | `escribe <texto>` as a local command | A restricted vocabulary cannot recognize free text | Second, unrestricted local pass, see decision D4 |
 
+### Your answers and what they change
+
+| Answer | Effect on the plan |
+| --- | --- |
+| Install what is needed | Packages and downloads in section 7 are approved |
+| No recordings for now | M0 checks speed with synthetic speech. Real accuracy is judged in your first live test |
+| Internal microphone and headset | Both are supported, with switching while Dilo runs |
+| Spanish, English and mixed speech | Every command gets an English form, and two local models run side by side |
+| Wake word "dilo" | Accepted only as the first word after a silence, to limit accidents |
+| `borra` or `delete` | Deletes one word |
+| `cierra pestaña` or `close tab` | Runs at once, without confirmation |
+| Hotkey `Super+Space` | Starts listening without the wake word; pressed again, it cancels |
+| MIT license | No code is reused from the two GPL projects |
+
+### Your everyday apps
+
+| App | Interface | Expected way to click |
+| --- | --- | --- |
+| Google Chrome | Browser | Extension for pages in M4; grid until then |
+| Terminal (Ptyxis) | GTK 4 | No labels: typing, keys and scrolling |
+| herdr | Runs in the terminal | Same as the terminal |
+| Claude Code | Runs in the terminal | Same as the terminal |
+| dani | Runs in the terminal | Same as the terminal |
+| Claude Desktop | Desktop app | AT-SPI, possibly only with an accessibility flag: UNVERIFIED |
+| Spotify (snap) | Desktop app | AT-SPI, possibly only with an accessibility flag: UNVERIFIED |
+| Zed | Custom-drawn | AT-SPI support UNVERIFIED; grid if it exposes nothing |
+| Sideboard | egui | AT-SPI support UNVERIFIED; the canvas will need the grid |
+
+Several of these may expose nothing, so the **grid moves from M6 to M1**. Firefox and
+VS Code are no longer test targets, because they are not on your list.
+
+The laptop's internal microphone is the only capture device connected now. A C-Media
+USB headset is saved as the default input but is unplugged.
+
 ### Verify-first status
 
 | # | Check | Status |
 | --- | --- | --- |
 | 1 | Session type | **Done.** Wayland today; Xfce on X11 from M0 |
-| 2 | AT-SPI exposure | **Partial.** See the next table; must be repeated in Xfce |
+| 2 | AT-SPI exposure | **Partial.** See the next table; repeated in Xfce for your everyday apps |
 | 3 | Provider selection | **Documentation conflicts.** The API reference and speech-to-text guide list `order`, `only` and `ignore`. The transcription tutorial, updated 2026-09-24, says they are not applied. UNVERIFIED until a live call |
-| 4 | Vosk and Whisper latency, 20 commands | **Not run.** Needs libvosk, recordings and credit |
-| 5 | Accuracy, 10 mixed phrases | **Not run.** Needs recordings and credit |
+| 4 | Vosk and Whisper latency, 20 commands | **Not run.** Vosk is timed in M0 with synthetic speech; Whisper waits for M5 |
+| 5 | Accuracy, 10 mixed phrases | **Postponed** until you want to record |
 | 6 | Crate maintenance | **Done** for direct dependencies, section 4. Transitive dependencies are checked in M0 |
 
 AT-SPI results in the current Wayland session, with `toolkit-accessibility` off:
@@ -69,7 +103,7 @@ qhints-rs uses GTK3 for its overlay and xdotool for clicks, so neither part fits
 ```mermaid
 flowchart LR
     MIC[Microphone] --> CAP[Audio callback]
-    CAP -->|20 ms frames, bounded| STT[STT thread: VAD + Vosk]
+    CAP -->|20 ms frames, bounded| STT[STT thread: VAD + Vosk es and en]
     HK[Hotkey and typed box] --> CORE
     STT -->|recognized phrase| CORE[Core: parser + state machine]
     CORE -->|draw, click, keys| X11[X11 thread: overlay + XTEST]
@@ -131,20 +165,19 @@ cannot be selected, some requests may miss the target.
 | Open port | None | Yes, reachable by any local process |
 | Authentication | Browser checks the extension ID; socket is limited to your user | Token and Origin checks we must write and maintain |
 | Extra process | Small relay started by the browser | None |
-| Firefox snap | Goes through the WebExtensions portal, which is present here; behavior in Xfce UNVERIFIED | Works without the portal |
+| Firefox snap, if added later | Goes through the WebExtensions portal, which is present here; behavior in Xfce UNVERIFIED | Works without the portal |
 
 **Recommendation: native messaging.** It opens no port and needs no secret. The relay
 is the same binary, `dilo native-host`, which forwards messages to a Unix socket in
-`$XDG_RUNTIME_DIR` with mode 0600. If the Firefox snap blocks it in M0, use the
-WebSocket for Firefox only, after your approval.
+`$XDG_RUNTIME_DIR` with mode 0600.
 
 ## 2. Threading model
 
 | Thread | Runs | Why |
 | --- | --- | --- |
 | Audio callback (owned by cpal) | Copies fixed-size frames into a bounded queue | Must never wait, allocate or log |
-| STT | Silence detection, wake word, Vosk | CPU work, isolated from the UI and network |
-| Core (main) | Parser, state machine, safety rules | One owner of state, so no shared locks |
+| STT | Silence detection, wake word, both Vosk models | CPU work, isolated from the UI and network |
+| Core (main) | Parser, state machine, cancellation | One owner of state, so no shared locks |
 | X11 | Overlay, hotkey, XTEST | One connection and strict action order |
 | IO | Single-threaded tokio: AT-SPI, HTTP, status icon, Unix socket | These are all waiting work, and atspi and ksni are async |
 
@@ -156,7 +189,7 @@ Rules:
   and older work is discarded before it can click or type.
 - The X11 thread types in small batches and checks that counter between them.
 - Network requests can be aborted. Audio already sent cannot be recalled.
-- During dictation, STT keeps listening locally for "para" spoken alone. The word
+- During dictation, STT keeps listening locally for "para" or "stop" spoken alone. The word
   inside a sentence is text, not a cancellation. The hotkey also cancels.
 
 ### States
@@ -167,16 +200,35 @@ stateDiagram-v2
     Idle --> Listening: wake word or hotkey
     Listening --> Listening: command
     Listening --> Dictating: dictado
-    Listening --> Confirming: risky command
     Dictating --> Listening: text inserted
-    Confirming --> Listening: sí or no
     Listening --> Idle: 10 s of silence
     Dictating --> Idle: para
-    Confirming --> Idle: para
     Listening --> Idle: para
 ```
 
 Staying in Listening between commands avoids repeating the wake word every time.
+
+There is no confirmation state. The only closing command in v1 is `cierra pestaña`,
+which you want to run at once. Closing the last tab may also close its window. A
+command that closes windows directly would need confirmation, but v1 has none.
+
+### Commands in both languages
+
+| Spanish | English | Action |
+| --- | --- | --- |
+| `etiquetas` | `labels` | Show numbered labels |
+| `clic <número>` | `click <number>` | Click a label or zoom into a grid cell |
+| `escribe <texto>` | `type <text>` | Type text |
+| `dictado` | `dictation` | Start cloud dictation |
+| `borra` | `delete` | Delete one word |
+| `enter`, `tab`, `escape` | same | Press that key |
+| `flecha arriba`, `flecha abajo` | `arrow up`, `arrow down` | Press an arrow key |
+| `control c` | same | Press Ctrl+C |
+| `sube`, `baja` | `scroll up`, `scroll down` | Scroll |
+| `abre <app>` | `open <app>` | Open an app |
+| `siguiente pestaña`, `pestaña anterior` | `next tab`, `previous tab` | Switch tabs |
+| `cierra pestaña` | `close tab` | Close the tab at once |
+| `para` | `stop` | Cancel everything |
 
 ## 3. Folder structure
 
@@ -189,12 +241,12 @@ dilo/
 ├── PLAN.md
 ├── src/
 │   ├── main.rs           subcommands: run, cmd, native-host
-│   ├── core.rs           event loop, states, confirmations, cancellation
+│   ├── core.rs           event loop, states, cancellation
 │   ├── command.rs        fixed command list and parser, pure functions
-│   ├── numbers.rs        Spanish numbers to integers
+│   ├── numbers.rs        Spanish and English numbers to integers
 │   ├── config.rs         TOML settings and app aliases
 │   ├── metrics.rs        per-step timing, no content
-│   ├── audio.rs          capture and bounded queue
+│   ├── audio.rs          capture, device switching, bounded queue
 │   ├── vad.rs            silence detection
 │   ├── stt/
 │   │   ├── mod.rs        SpeechEngine trait
@@ -225,6 +277,18 @@ module and the rule becomes `deny` with a single exception.
 
 - **Speech engine trait:** takes 16 kHz mono audio and returns text, timing and engine
   name. Commands and dictation can therefore change engine separately.
+- **Two languages:** the Spanish and English small models hear the same audio, each
+  with its own restricted vocabulary. A phrase runs only if one model matches a whole
+  command. If both match different commands, the higher confidence wins; if they are
+  close, nothing runs. App names work in both languages through aliases. Mixing inside
+  one command, such as "clic seven", is not covered in the first iteration.
+- **Microphones:** Dilo follows the system default input and reconnects when a headset
+  is plugged in or removed. A setting can pin one device. The silence threshold adapts
+  to each microphone.
+- **Deleting a word:** Ctrl+Backspace in desktop apps and Ctrl+W in terminals, set per
+  app. Behavior in herdr, Claude Code and dani is UNVERIFIED.
+- **Tabs:** keys are set per app. When herdr is in use in the active terminal,
+  they act on herdr's tabs through `herdr tab`; otherwise they act on Ptyxis tabs.
 - **Vocabulary:** command words, app aliases and the label numbers on screen. The
   `vosk` 0.3.1 crate can set a grammar only when creating a recognizer, so Dilo
   prepares a new recognizer when labels change. The cost is UNVERIFIED. If it is too
@@ -281,8 +345,10 @@ UNVERIFIED and will be checked with `cargo-audit` and `cargo-deny` in M0.
 - The newest release with a Linux x86_64 library zip among those checked is **0.3.45,
   from 2022-12-14**. Release 0.3.50 lists no Linux files. The upstream repository is
   still active (last push 2026-12-15) and uses Apache-2.0.
-- Model: `vosk-model-small-es-0.42`, 38 MiB, the current small Spanish model. Its
-  license is UNVERIFIED.
+- Models: `vosk-model-small-es-0.42` (39 MB) and `vosk-model-small-en-us-0.15`
+  (40 MB). Vosk's model page lists both as Apache 2.0.
+- **Memory risk:** two models may not fit in the 400 MB target. If M0 shows this, you
+  choose between raising the target and using one language at a time.
 - Proposed location: `~/.local/share/dilo/`, with recorded SHA-256 checksums.
   `build.rs` reads `VOSK_LIB_DIR` and sets the runtime path, so no system-wide
   library is installed.
@@ -294,7 +360,19 @@ replacement for commands, because they must work offline.
 
 ## 5. Milestones
 
-Each milestone ends with a demo and measurements, then waits for your approval.
+**First iteration: M0 to M3.** I report results after each one and stop only if a check
+fails or a decision is yours. After M3 you test by voice in your everyday apps, and we
+decide what to improve before starting M4.
+
+| Milestone | Result | Iteration |
+| --- | --- | --- |
+| M0 | Installation and throwaway checks | First |
+| M1 | Labels, grid and clicks with typed commands | First |
+| M2 | Voice in Spanish and English, wake word | First |
+| M3 | Keys, typing, tabs and terminal | First |
+| M4 | Chrome extension | Later |
+| M5 | Cloud dictation | Later |
+| M6 | Settings and autostart | Later |
 
 ### M0: throwaway checks
 
@@ -303,41 +381,39 @@ added to this plan.
 
 Tasks:
 
-1. With your approval, install Xfce and confirm login, both monitors, sound, the
+1. Install Xfce, libvosk and both models. Confirm login, both monitors, sound, the
    status icon area and that GNOME still works.
-2. Repeat the AT-SPI scan for Firefox, Chrome, VS Code and Ptyxis: elements, time and
-   coordinates. Test Chrome and VS Code with and without
-   `--force-renderer-accessibility`.
+2. Scan the everyday apps through AT-SPI: elements, time and coordinates. Test Chrome,
+   Claude Desktop and Spotify with and without `--force-renderer-accessibility`.
 3. Test an overlay that is transparent, on top and click-through on both monitors.
-4. Type `ñ á é í ó ú ü ¿ ¡` through XTEST in each app, with the `us` and `latam` layouts.
-5. Record 20 commands and 10 mixed Spanish and English phrases, with your consent.
-   Delete them when M0 ends unless you choose to keep them for tests.
-6. Compare Vosk and Whisper on the 20 commands: median, p95 and accuracy. Measure
-   Vosk memory and the cost of creating a recognizer.
-7. Send the 10 phrases to Whisper with language `es` and with automatic detection.
-   Report word error rate and errors in English terms.
-8. Test `provider.only: ["groq"]` and `provider.order`. Look for the serving provider
-   in the response or the OpenRouter activity page.
-9. Send one native message from the Firefox snap and from Chrome.
-10. Run `cargo-audit` and `cargo-deny` on the proposed dependencies.
+4. Type `ñ á é í ó ú ü ¿ ¡` through XTEST in each app, with the `us` and `latam`
+   layouts.
+5. Generate 20 commands in each language with `espeak-ng` and time both Vosk models
+   together: median, p95, memory and the cost of creating a recognizer. Synthetic
+   speech measures speed, not accuracy with your voice.
+6. Check capture from the internal microphone and the headset, and switching between
+   them. The headset must be plugged in for this.
+7. Test the delete-word and tab keys in each app.
+8. Run `cargo-audit` and `cargo-deny` on the proposed dependencies.
 
 Acceptance:
 
-- Every item under "Verify first" has a measured answer.
-- At least 19 of 20 commands are recognized, with p95 under 300 ms from end of speech.
-- The spend stays under $0.05.
+- Each everyday app has a known way to click: AT-SPI, extension, grid or keys only.
+- Both models together decode with p95 under 300 ms from end of speech.
+- Memory for both models is measured against the 400 MB target.
+- No OpenRouter credit is spent.
 
 Risks:
 
 - GDM 50 had a bug that broke X11 sessions. Ubuntu's changelog lists the fix in 50.1
   and this laptop has 50.3. If login still fails, LightDM is the fallback, with your
   approval.
-- Vosk may exceed the memory target or lack words such as "etiquetas".
+- Vosk may exceed the memory target or lack words such as "etiquetas" or "dilo".
 - If neither Vosk nor sherpa-onnx passes, stop and review the targets with you.
 
-### M1: desktop labels with typed commands
+### M1: desktop labels and grid with typed commands
 
-Usable result: press a hotkey, type `etiquetas`, then `clic 7`.
+Usable result: press `Super+Space`, type `etiquetas`, then `clic 7`, in any app.
 
 Tasks:
 
@@ -345,12 +421,16 @@ Tasks:
 - Add the hotkey and a small typed-command box that leaves the target window active.
 - Add the AT-SPI scan, event-updated cache and hard timeout.
 - Add the overlay, mouse click, status icon and `para`.
+- Add the grid: 8 by 6 cells, then 4 by 3, then 3 by 3. `clic <número>` zooms in at the
+  first two levels and clicks at the third.
 - Add `dilo cmd "..."` for scripted tests.
 
 Acceptance:
 
 - Labels appear in under 200 ms at p95 over 50 runs, in each app that exposes elements.
 - 50 of 50 clicks land on the chosen element, across both monitors.
+- `etiquetas` opens the grid when no elements are found, except in terminals.
+- Any 20 by 20 pixel target on either monitor is reachable in three grid commands.
 - A frozen app cannot delay the overlay beyond the scan timeout.
 - `para` hides labels and cancels pending work.
 
@@ -360,18 +440,22 @@ very large trees. Labels are cleared when the window moves, scrolls or loses foc
 ### M2: local voice and wake word
 
 Usable result: hands-free `etiquetas`, `clic <número>`, `sube`, `baja`,
-`abre <app>` and `para`, with no network.
+`abre <app>` and `para`, plus their English forms, with no network.
 
 Tasks:
 
-- Add capture, voice detection, Vosk and the vocabulary built from current labels.
+- Add capture, voice detection, both Vosk models and the vocabulary built from current
+  labels.
+- Add microphone selection and reconnection.
 - Add the wake word. Voice detection runs first, so Vosk sleeps during silence.
-- Add scrolling and `abre <app>` using a configured list of Spanish aliases.
+- Add scrolling and `abre <app>` using a configured list of aliases for your apps.
 - Show Idle, Listening and Dictating states in the status icon.
 
 Acceptance:
 
-- At least 95% of 100 spoken commands are correct, and no wrong command runs.
+- In your live test, at least 95% of 100 spoken commands are correct and no wrong
+  command runs. Results are counted separately by language and microphone.
+- Plugging in or removing the headset does not require a restart.
 - Unambiguous commands: p95 under 300 ms. Commands with a longer possible number are
   reported separately.
 - At most one false activation in one hour of normal speech or video.
@@ -383,37 +467,38 @@ internal microphone's quality; and unknown words, solved with aliases.
 
 ### M3: keys, typing and terminal
 
-Usable result: work in a terminal by voice.
+Usable result: work by voice in the terminal, herdr, Claude Code and dani.
 
 Tasks:
 
 - Add `enter`, `tab`, `escape`, `flecha arriba`, `flecha abajo`, `control c` and
   `borra`.
 - Add `escribe <texto>` with Unicode typing and a local free-text pass.
-- Add tab commands, with key maps per app and the confirmation step.
+- Add tab commands and delete-word, with key maps per app.
 - Add terminal detection.
 
 Acceptance:
 
-- A 200-character Spanish text is typed exactly in Firefox, Chrome, VS Code and Ptyxis,
-  20 times each.
+- A 200-character Spanish text is typed exactly in Chrome, Ptyxis, Claude Code, dani,
+  Claude Desktop and Zed, 20 times each.
 - Typing never sends Enter, even if the recognized text contains a line break.
-- `cierra pestaña` does nothing until confirmed.
+- `borra` and `delete` remove exactly one word in each of those apps.
+- `cierra pestaña` and `close tab` close only the active tab, without asking.
 - `para` stops a long text within 100 ms after it is recognized.
 - If focus changes while typing, typing stops.
 
 Risks: some apps react late to keyboard map changes, and local free text may be
 inaccurate.
 
-### M4: browser extension
+### M4: Chrome extension
 
-Usable result: numbered links, buttons and inputs in Chrome and Firefox.
+Usable result: numbered links, buttons and inputs in Chrome.
 
 Tasks:
 
-- Build one extension with a manifest for each browser.
+- Build one extension for Chrome.
 - Number only visible elements, including open shadow DOM and permitted iframes.
-- Add the relay, its host manifests and a versioned message format.
+- Add the relay, its host manifest and a versioned message format.
 - Ask for the minimum permissions and send no page text or URLs to Dilo.
 
 Acceptance:
@@ -423,8 +508,8 @@ Acceptance:
 - An unknown extension ID cannot connect, and nothing listens on a network port.
 - Closing the browser does not affect Dilo.
 
-Risks: the Firefox snap, sites with unusual controls, and Firefox signing. Regular
-Firefox needs a signed extension for permanent installation.
+Risks: sites with unusual controls. Firefox is postponed; adding it would need Mozilla
+signing and a test of native messaging from the snap.
 
 ### M5: cloud dictation
 
@@ -433,7 +518,10 @@ Usable result: say `dictado`, speak, and see the text inserted.
 Tasks:
 
 - Add the OpenRouter client, connection reuse and a warm connection on activation.
-- Add the Groq preference, if M0 proves that it works, and the approved backup model.
+- With your approval to spend, test the Groq preference through `provider.only` and
+  `provider.order`, then compare Whisper with Vosk.
+- Let Whisper detect the language, since you mix Spanish and English.
+- Add the backup model.
 - Remove tags such as `<|speaker:0|>`, control characters and line breaks.
 - Add the daily cap, a timeout and a local record of seconds and cost.
 
@@ -448,34 +536,31 @@ Acceptance:
 Risks: provider choice, network variation and invented text on near-silent audio.
 Clips without detected speech are not sent.
 
-### M6: grid, settings and autostart
+### M6: settings and autostart
 
-Usable result: Dilo starts with Xfce and works in apps that expose nothing.
+Usable result: Dilo starts with Xfce and is configured from one file.
 
 Tasks:
 
-- Add the grid: 8 by 6 cells, then 4 by 3, then 3 by 3. `clic <número>` zooms in at the
-  first two levels and clicks at the third.
 - Document the settings file and report errors without crashing.
 - Add an Xfce autostart entry, with a switch to disable it.
 
 Acceptance:
 
-- Any 20 by 20 pixel target on either monitor is reachable in three commands.
-- `etiquetas` opens the grid when no elements are found.
 - An invalid setting shows a clear message and uses its default.
 - After login, Dilo starts only in Xfce. It stays stable for 8 hours without memory
   growth above 10%.
 
-Risks: three commands per click is slow, so the grid remains a fallback.
+Risks: Xfce may start Dilo before audio or the status icon area is ready.
 
 ## 6. Test plan
 
 | Level | What | How |
 | --- | --- | --- |
 | Unit | Parser, numbers, text cleanup, spend cap | Tables of valid, invalid and ambiguous phrases |
-| State | Cancellation, confirmations, focus changes | Simulated events and a fake clock |
-| Speech | Accuracy and speed | Recorded files replayed at real speed |
+| State | Cancellation, focus changes | Simulated events and a fake clock |
+| Speech | Speed, and regressions in both languages | Synthetic speech now; your recordings later, if you agree |
+| Live | Accuracy with your voice | Your test after M3, with both microphones |
 | Desktop | Labels, clicks, typing | Test window with known targets in the Xfce session |
 | Network | Timeout, 429, 5xx, provider failure | Local fake server, no credit used |
 | Privacy | No early audio, no secrets in logs | Fake server plus a search for a dummy key |
@@ -503,14 +588,16 @@ relay but not the browser.
 
 ## 7. System packages
 
-Nothing here will run without your approval.
+You approved these on 2026-12-25. `sudo` will ask for your password.
 
 ### Needed for M0
 
-A simulation showed 36 new packages, no upgrades and no removals:
+A simulation of the first command showed 36 new packages, no upgrades and no removals.
+The second adds the synthetic voice for tests and was not simulated:
 
 ```bash
 sudo apt install --no-install-recommends xserver-xorg xfce4
+sudo apt install --no-install-recommends espeak-ng
 ```
 
 Then log out and choose the Xfce session on the login screen. GNOME stays installed.
@@ -530,7 +617,8 @@ sudo apt install lightdm   # GDM cannot start Xfce; changes the login screen
 ### Downloads outside apt
 
 - `vosk-linux-x86_64-0.3.45.zip` from the vosk-api GitHub releases, about 7 MB.
-- `vosk-model-small-es-0.42` from alphacephei.com, 38 MiB.
+- `vosk-model-small-es-0.42` and `vosk-model-small-en-us-0.15` from alphacephei.com,
+  about 79 MB together.
 - Development tools for M0:
 
 ```bash
@@ -546,38 +634,43 @@ gsettings set org.gnome.desktop.interface toolkit-accessibility true
 
 ## 8. Decisions and open questions
 
-### Already decided
+### Decided by you on 2026-12-25
 
-- **Session:** Xfce on X11. Confirmed by you on 2026-12-25.
-
-### Needs your approval
-
-| # | Decision | Recommendation |
+| # | Decision | Result |
 | --- | --- | --- |
-| D1 | Install `xserver-xorg` and `xfce4` | Yes; M0 cannot continue without them |
-| D2 | Download libvosk and the model, and turn on accessibility | Yes |
-| D3 | Backup dictation model | `openai/whisper-large-v3` through the same endpoint. It costs more than Turbo. The Fish Audio 1 models are listed, but their price and quality are UNVERIFIED |
-| D4 | Engine for `escribe <texto>` | Local Vosk without a restricted vocabulary: works offline, less accurate. Use `dictado` for quality |
-| D5 | Wake word | Start with "oye dilo". It should trigger by accident less often than "dilo" |
-| D6 | Add "sí" and "no", valid only while confirming | Yes; hands-free confirmation needs them |
-| D7 | Ask before `cierra pestaña` | Yes, since a tab may hold unsaved text |
-| D8 | Meaning of `borra` | One Backspace. Deleting a word or the last dictation would be a different command |
-| D9 | M0 credit limit | $0.05 |
+| - | Session | Xfce on X11 |
+| D1 | Install `xserver-xorg` and `xfce4` | Approved |
+| D2 | Download libvosk and the models, turn on accessibility | Approved |
+| D5 | Wake word | "dilo" |
+| D7 | `cierra pestaña` | No confirmation |
+| D8 | `borra` and `delete` | Delete one word |
+| D13 | License | MIT |
+| - | Hotkey | `Super+Space` |
+| - | Microphones | Internal and headset |
+| - | Recordings | Not now |
+| - | Tab commands inside herdr | Control herdr's tabs |
+
+D6, adding "sí" and "no", is dropped because nothing in v1 needs confirmation.
+
+### Defaults I will use unless you object
+
+| # | Decision | Default |
+| --- | --- | --- |
+| D3 | Backup dictation model | `openai/whisper-large-v3` through the same endpoint; it costs more than Turbo |
+| D4 | Engine for `escribe <texto>` | Local Vosk without a restricted vocabulary: works offline, less accurate, and weak on mixed sentences |
 | D10 | Daily cloud limit | $0.05 |
 | D11 | Browser link | Native messaging |
-| D12 | Firefox signing in M4 | Unlisted signing with a Mozilla account; the alternative is reloading the extension after each restart |
-| D13 | License for Dilo | MIT, which means no code from the two GPL projects |
+| D12 | Browsers in M4 | Chrome only; Firefox postponed |
+
+### Still needs your approval, before M5
+
+- **D9:** a $0.05 limit for the live Whisper tests. The first iteration spends nothing.
 
 Cost basis: Groq's listed price of $0.000011 per second is about $0.04 per hour of
 audio. The daily limit equals about 75 minutes, and $3.90 equals about 98 hours. A
 minimum charge per request would reduce this and is UNVERIFIED through OpenRouter.
 
-### Open questions
-
-1. Which apps do you use every day besides Firefox, Chrome, VS Code and Ptyxis?
-2. Which hotkey do you prefer? Proposed: `Super+Space`, if Xfce leaves it free.
-3. Will you use the internal microphone or a headset?
-
 ### Next step
 
-Reply with approval or changes for D1 to D13. M0 starts only after that.
+Start M0. You will need to enter your `sudo` password and then log in to the Xfce
+session.
