@@ -45,7 +45,7 @@ pub enum Event {
     X11(X11Event),
     Io(IoEvent),
     /// Time passed; send it when [`Core::deadline`](crate::core::Core::deadline) is
-    /// reached.
+    /// reached. Ask again after every event, since it moves.
     Tick,
 }
 
@@ -62,8 +62,15 @@ pub enum SttEvent {
     /// The wake word, accepted only after a silence. Send it before the command when
     /// both were heard in one phrase.
     Wake,
-    /// Voice started; keeps the listening timeout from expiring mid-sentence.
+    /// Voice started; suspends the listening timeout until [`SttEvent::SpeechEnded`].
     SpeechStarted,
+    /// Voice stopped; restarts the listening timeout.
+    ///
+    /// Every `SpeechStarted` must be followed by one of these, after the phrase's
+    /// [`SttEvent::Heard`] if there is one, or the core listens forever. That includes
+    /// noise with no text, decoding errors, a lost or switched microphone, and a state
+    /// change that resets the recognizer.
+    SpeechEnded,
     /// A finished phrase, with what each local model heard.
     Heard {
         id: CommandId,

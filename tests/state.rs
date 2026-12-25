@@ -236,8 +236,6 @@ fn speech_and_commands_restart_the_timeout() {
     let mut rig = Rig::new();
     rig.wake();
     rig.wait(9);
-    rig.send(Event::Stt(SttEvent::SpeechStarted));
-    rig.wait(9);
     rig.say("sube");
     rig.wait(9);
     assert_eq!(rig.core.state(), State::Listening);
@@ -245,6 +243,47 @@ fn speech_and_commands_restart_the_timeout() {
     rig.say("ruido");
     rig.wait(1);
     assert_eq!(rig.core.state(), State::Idle);
+}
+
+#[test]
+fn a_phrase_longer_than_the_timeout_still_runs() {
+    let mut rig = Rig::new();
+    rig.wake();
+    rig.wait(1);
+    rig.send(Event::Stt(SttEvent::SpeechStarted));
+    assert_eq!(rig.core.deadline(), None);
+    rig.wait(12);
+    assert_eq!(inputs(&rig.say("escribe una frase larga")).len(), 1);
+    // Running it does not restart the timer while speech is still active.
+    assert_eq!(rig.core.deadline(), None);
+    rig.send(Event::Stt(SttEvent::SpeechEnded));
+    rig.wait(9);
+    assert_eq!(rig.core.state(), State::Listening);
+    rig.wait(1);
+    assert_eq!(rig.core.state(), State::Idle);
+}
+
+#[test]
+fn noise_restarts_the_timeout_once_it_ends() {
+    let mut rig = Rig::new();
+    rig.wake();
+    rig.wait(9);
+    rig.send(Event::Stt(SttEvent::SpeechStarted));
+    rig.wait(30);
+    rig.send(Event::Stt(SttEvent::SpeechEnded));
+    assert_eq!(rig.core.deadline(), Some(rig.now + Duration::from_secs(10)));
+    rig.wait(10);
+    assert_eq!(rig.core.state(), State::Idle);
+}
+
+#[test]
+fn a_wake_word_heard_mid_speech_waits_for_its_end() {
+    let mut rig = Rig::new();
+    rig.send(Event::Stt(SttEvent::SpeechStarted));
+    rig.wake();
+    assert_eq!(rig.core.deadline(), None);
+    rig.send(Event::Stt(SttEvent::SpeechEnded));
+    assert_eq!(rig.core.deadline(), Some(rig.now + Duration::from_secs(10)));
 }
 
 #[test]
@@ -426,10 +465,50 @@ fn failed_dictation_returns_to_listening() {
 }
 
 #[test]
-fn typed_commands_work_while_idle() {
+fn typed_commands_work_while_idle_without_starting_to_listen() {
     let mut rig = Rig::new();
-    assert_eq!(inputs(&rig.typed("enter")).len(), 1);
-    assert_eq!(rig.core.state(), State::Listening);
+    assert_eq!(inputs(&rig.typed("baja")).len(), 1);
+    assert_eq!(rig.core.state(), State::Idle);
+    assert_eq!(rig.core.deadline(), None);
+    rig.wait(5);
+    let actions = rig.say("cierra pestaña");
+    assert_eq!(rejection(&actions), Some(Rejection::NotListening));
+    assert!(inputs(&actions).is_empty());
+}
+
+#[test]
+fn labels_shown_while_idle_expire() {
+    let labels = [label(7, Target::Point)];
+    let mut rig = Rig::new();
+    let (generation, scan) = scan_of(&rig.typed("etiquetas"));
+    assert!(shows_labels(&rig.scanned(generation, scan, &labels)));
+    assert_eq!(rig.core.state(), State::Idle);
+    assert_eq!(rig.core.deadline(), Some(rig.now + Duration::from_secs(10)));
+    rig.wait(9);
+    assert_eq!(inputs(&rig.typed("clic 7")).len(), 1);
+    assert_eq!(rig.core.deadline(), None);
+
+    let (generation, scan) = scan_of(&rig.typed("etiquetas"));
+    rig.scanned(generation, scan, &labels);
+    assert!(rig.wait(10).contains(&Action::X11(X11Request::HideLabels)));
+    assert_eq!(rig.core.deadline(), None);
+    assert_eq!(
+        rejection(&rig.typed("clic 7")),
+        Some(Rejection::UnknownLabel)
+    );
+}
+
+#[test]
+fn typed_dictation_returns_to_idle() {
+    let mut rig = Rig::new();
+    rig.typed("dictado");
+    assert_eq!(rig.core.state(), State::Dictating);
+    assert_eq!(inputs(&rig.transcribed(0, Some("hola"))).len(), 1);
+    assert_eq!(rig.core.state(), State::Idle);
+
+    rig.typed("dictado");
+    rig.send(Event::Stt(SttEvent::DictationFailed { generation: 0 }));
+    assert_eq!(rig.core.state(), State::Idle);
 }
 
 #[test]

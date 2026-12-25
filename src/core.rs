@@ -56,8 +56,14 @@ pub struct Core {
     apps: Apps,
     timeout: Duration,
     min_confidence: f32,
-    /// Set only while listening.
+    /// When listening ends. Unset while the user is speaking.
     deadline: Option<Instant>,
+    /// When labels shown while idle are hidden.
+    labels_deadline: Option<Instant>,
+    /// Between `SpeechStarted` and `SpeechEnded`.
+    speaking: bool,
+    /// The state to return to when dictation ends.
+    after_dictation: State,
     labels: Vec<Label>,
     /// Number of the latest scan requested.
     scans: u64,
@@ -73,6 +79,9 @@ impl Core {
             timeout: config.listening_timeout,
             min_confidence: config.min_confidence,
             deadline: None,
+            labels_deadline: None,
+            speaking: false,
+            after_dictation: State::Idle,
             labels: Vec::new(),
             scans: 0,
             scan_pending: false,
@@ -85,14 +94,15 @@ impl Core {
 
     /// When the loop must send [`Event::Tick`], if ever.
     pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        // Never both: one belongs to listening, the other to idle.
+        self.deadline.or(self.labels_deadline)
     }
 
     /// Applies one event and returns what to do, in order.
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        // Checked on every event, so a late tick cannot extend the listening time.
-        if self.deadline.is_some_and(|deadline| now >= deadline) {
+        // Checked on every event, so a late tick cannot extend a timeout.
+        if self.deadline().is_some_and(|deadline| now >= deadline) {
             self.forget_labels(&mut out);
             self.set_state(State::Idle, now, &mut out);
         }
@@ -139,6 +149,9 @@ impl Core {
                     out.push(Action::Stt(SttRequest::SetLabels(numbers)));
                     // The user gets the whole timeout to read the labels.
                     self.set_state(self.state, now, &mut out);
+                    if self.state == State::Idle && !self.labels.is_empty() {
+                        self.labels_deadline = Some(now + self.timeout);
+                    }
                 }
             }
             Event::Io(IoEvent::Transcribed {
@@ -147,7 +160,7 @@ impl Core {
                 text,
             }) => {
                 if self.dictating(generation) {
-                    self.set_state(State::Listening, now, &mut out);
+                    self.set_state(self.after_dictation, now, &mut out);
                     out.push(match text.and_then(|text| command::typable(&text.0)) {
                         Some(text) => perform(id, generation, Input::Type(text)),
                         None => rejected(id, Rejection::DictationFailed),
@@ -165,10 +178,14 @@ impl Core {
                     self.set_state(State::Listening, now, out);
                 }
             }
+            // Tracked in every state: the wake word is heard while still idle.
             SttEvent::SpeechStarted => {
-                if self.state == State::Listening {
-                    self.set_state(State::Listening, now, out);
-                }
+                self.speaking = true;
+                self.deadline = None;
+            }
+            SttEvent::SpeechEnded => {
+                self.speaking = false;
+                self.set_state(self.state, now, out);
             }
             SttEvent::Heard {
                 id,
@@ -208,13 +225,14 @@ impl Core {
             }
             SttEvent::DictationFailed { generation } => {
                 if self.dictating(generation) {
-                    self.set_state(State::Listening, now, out);
+                    self.set_state(self.after_dictation, now, out);
                 }
             }
         }
     }
 
-    /// A typed command is explicit, so it also works while idle.
+    /// A typed command is explicit, so it also works while idle. It never starts
+    /// listening: only the wake word or the hotkey turns voice commands on.
     fn typed(&mut self, id: CommandId, text: &Spoken, now: Instant, out: &mut Vec<Action>) {
         match command::parse(&text.0, &self.apps) {
             None => out.push(rejected(id, Rejection::NotACommand)),
@@ -297,6 +315,7 @@ impl Core {
                         None
                     }
                     Command::Dictation => {
+                        self.after_dictation = self.state;
                         self.set_state(State::Dictating, now, out);
                         out.push(Action::Stt(SttRequest::StartDictation { generation }));
                         return;
@@ -306,12 +325,14 @@ impl Core {
             }
         };
         out.extend(input.map(|input| perform(id, generation, input)));
-        self.set_state(State::Listening, now, out);
+        // Restarts the timeout if listening; an idle core stays idle.
+        self.set_state(self.state, now, out);
     }
 
     fn cancel(&mut self, now: Instant, out: &mut Vec<Action>) {
         self.generation.cancel();
         self.labels.clear();
+        self.labels_deadline = None;
         self.scan_pending = false;
         // Sent even if the core knows of no labels: "stop" must leave a clean screen.
         out.push(Action::X11(X11Request::HideLabels));
@@ -320,9 +341,14 @@ impl Core {
         self.set_state(State::Idle, now, out);
     }
 
-    /// Enters `state`, restarting the listening timeout.
+    /// Enters `state`, restarting the listening timeout unless the user is speaking.
     fn set_state(&mut self, state: State, now: Instant, out: &mut Vec<Action>) {
-        self.deadline = (state == State::Listening).then(|| now + self.timeout);
+        let listening = state == State::Listening;
+        self.deadline = (listening && !self.speaking).then(|| now + self.timeout);
+        if listening {
+            // The labels now expire with the listening timeout.
+            self.labels_deadline = None;
+        }
         if self.state != state {
             self.state = state;
             out.push(Action::Stt(SttRequest::SetState(state)));
@@ -333,6 +359,7 @@ impl Core {
     /// Hides the labels and ignores any scan in progress.
     fn forget_labels(&mut self, out: &mut Vec<Action>) {
         self.scan_pending = false;
+        self.labels_deadline = None;
         if !self.labels.is_empty() {
             self.labels.clear();
             out.push(Action::X11(X11Request::HideLabels));
