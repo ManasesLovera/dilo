@@ -9,9 +9,10 @@ dictation and is designed to work hands-free.
 Dilo is not an AI agent. No language model decides what to do: commands are matched
 against a fixed list.
 
-> **Status: early development.** M1 works end to end through the Super+Space typed
-> command box and `dilo cmd "..."`; voice, dictation and browser integration are still
-> in progress. See [PLAN.md](PLAN.md) for the design, milestones and open decisions.
+> **Status: early development.** M1 typed commands and M2 local voice commands
+> (Spanish and English, wake word and Super+Space) work end to end. Dictation and
+> browser integration are still in progress. See [PLAN.md](PLAN.md) for the design,
+> milestones and open decisions.
 
 ## Planned commands
 
@@ -30,6 +31,41 @@ against a fixed list.
 | `siguiente pestaña`, `pestaña anterior` | Switch tabs |
 | `cierra pestaña` | Close the tab |
 | `para` | Cancel everything |
+
+## Local voice commands
+
+Voice commands run offline with Vosk; no audio leaves the laptop for them. Say
+`dilo` or `hey dilo` as the first words after silence, joined with a command
+(`dilo etiquetas`) or followed by a short pause and the command. Dilo stays in
+Listening for 10 seconds of silence, and `para` or `stop` cancels at once. A longer
+visible number is waited for 300 ms before clicking; without one, Dilo does not wait.
+
+A single command must stay in one language: the small Vosk models cannot mix Spanish
+and English inside one command (for example `dilo labels` or `clic seven`). Wake with
+`dilo`, pause, and then say the English command.
+
+`Super+Space` starts listening without the wake word, and pressed again cancels.
+To use only Super+Space, set `wake_word = false` in `$XDG_CONFIG_HOME/dilo/config.toml`:
+
+```toml
+wake_word = false
+```
+
+The typed-command box is no longer opened by Super+Space. Open it with `dilo box`
+and send scripted commands with `dilo cmd "etiquetas"`. While idle, Vosk is not fed
+audio during silence.
+
+Default app aliases are configured in `config.rs`. `abre` and `open` launch only
+configured aliases, without a shell. Sideboard is not in `PATH`: Dilo detects
+`~/dev/sideboard/target/release/sideboard` or `~/dev/sideboard/target/debug/sideboard`,
+and `[apps] sideboard = "/path/to/sideboard"` overrides it. Other aliases can be
+overridden the same way:
+
+```toml
+[apps]
+sideboard = "/opt/sideboard/sideboard"
+terminal = ["ptyxis", "--new-window"]
+```
 
 ### Chrome accessibility flag
 

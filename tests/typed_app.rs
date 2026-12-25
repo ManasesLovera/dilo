@@ -770,11 +770,20 @@ fn run_private() {
         label_stats.p95.as_secs_f64() * 1000.0
     );
 
-    // Typed box: Super+Space opens it without changing the active window.
+    // Typed box: `dilo box` opens it without changing the active window.
     let active_before = active_window(&conn, root);
     assert_eq!(active_before, Some(click_window));
     let before = button_lines(&log_path).len();
-    press_hotkey(&conn, root);
+    let mut box_cmd = Command::new(exe);
+    box_cmd.arg("box");
+    dilo_env(&mut box_cmd);
+    let boxed = box_cmd.output().expect("dilo box");
+    assert!(
+        boxed.status.success(),
+        "dilo box failed: {}",
+        String::from_utf8_lossy(&boxed.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&boxed.stdout).trim(), "box: ok");
     thread::sleep(Duration::from_millis(120));
     assert_eq!(active_window(&conn, root), active_before);
     type_text(&conn, root, "etiquetas");
@@ -795,11 +804,14 @@ fn run_private() {
     let lines = wait_buttons(&log_path, before + 1);
     assert_eq!(lines[before], first_click);
     assert_eq!(active_window(&conn, root), active_before);
-    println!("typed box: Super+Space typed etiquetas and kept the target window");
+    println!("typed box: `dilo box` typed etiquetas and kept the target window");
 
-    // Super+Space pressed again cancels the box; keys go to the target again.
+    // Super+Space cancels the box; keys go to the target again.
     let _ = fs::write(&log_path, "");
-    press_hotkey(&conn, root);
+    let mut box_cmd = Command::new(exe);
+    box_cmd.arg("box");
+    dilo_env(&mut box_cmd);
+    assert!(box_cmd.status().expect("dilo box").success());
     thread::sleep(Duration::from_millis(100));
     type_text(&conn, root, "etiquetas");
     thread::sleep(Duration::from_millis(50));
@@ -817,7 +829,10 @@ fn run_private() {
 
     // para while the box is open closes it and releases the keyboard.
     let _ = fs::write(&log_path, "");
-    press_hotkey(&conn, root);
+    let mut box_cmd = Command::new(exe);
+    box_cmd.arg("box");
+    dilo_env(&mut box_cmd);
+    assert!(box_cmd.status().expect("dilo box").success());
     thread::sleep(Duration::from_millis(100));
     assert_eq!(ok(&socket_path, "para"), "stopped");
     deliver_key(&conn, root, &log_path, "y");

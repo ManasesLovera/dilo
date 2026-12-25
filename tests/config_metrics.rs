@@ -18,6 +18,7 @@ fn settings_override_defaults() {
         end_silence_ms = 250
         primary_language = "en"
         microphone = "Headset"
+        wake_word = false
         [apps]
         "Música" = "spotify"
         terminal = ["xterm", "-fg", "white"]
@@ -35,6 +36,8 @@ fn settings_override_defaults() {
     assert_eq!(config.end_silence, Duration::from_millis(250));
     assert_eq!(config.primary_language, Lang::En);
     assert_eq!(config.microphone.as_deref(), Some("Headset"));
+    assert!(!config.wake_word);
+    assert!(Config::default().wake_word);
     assert_eq!(config.apps["musica"], ["spotify"]);
     assert_eq!(config.apps["terminal"], ["xterm", "-fg", "white"]);
     assert_eq!(config.apps["editor"], ["zed"]);
@@ -50,6 +53,52 @@ fn settings_override_defaults() {
 }
 
 #[test]
+fn default_apps_cover_the_users_apps_and_sideboard_is_detected() {
+    let apps = Config::default().apps;
+    for alias in [
+        "chrome",
+        "navegador",
+        "terminal",
+        "claude",
+        "zed",
+        "editor",
+        "spotify",
+        "sideboard",
+        "pizarra",
+    ] {
+        assert!(apps.contains_key(alias), "{alias} missing");
+    }
+    assert!(
+        apps["chrome"]
+            .iter()
+            .any(|arg| arg == dilo::config::CHROME_ACCESSIBILITY_FLAG)
+    );
+    // Sideboard is not in PATH on this laptop: a built binary is detected.
+    let home = std::env::temp_dir().join(format!("dilo-sideboard-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let debug = home.join("dev/sideboard/target/debug");
+    std::fs::create_dir_all(&debug).unwrap();
+    assert_eq!(dilo::config::detect_sideboard(&home), None);
+    let debug_bin = debug.join("sideboard");
+    std::fs::write(&debug_bin, b"binary").unwrap();
+    assert_eq!(
+        dilo::config::detect_sideboard(&home),
+        Some(debug_bin.clone())
+    );
+    let release = home.join("dev/sideboard/target/release");
+    std::fs::create_dir_all(&release).unwrap();
+    let release_bin = release.join("sideboard");
+    std::fs::write(&release_bin, b"binary").unwrap();
+    assert_eq!(dilo::config::detect_sideboard(&home), Some(release_bin));
+    let _ = std::fs::remove_dir_all(&home);
+    // A configured path overrides the detected one.
+    let (config, errors) = Config::parse("[apps]\nsideboard = \"/opt/sideboard\"\n");
+    assert_eq!(errors, []);
+    assert_eq!(config.apps["sideboard"], ["/opt/sideboard"]);
+    assert_eq!(config.apps["pizarra"], Config::default().apps["pizarra"]);
+}
+
+#[test]
 fn each_invalid_setting_is_reported_and_keeps_its_default() {
     let table = [
         ("listening_timeout_secs = 0", "listening_timeout_secs"),
@@ -59,6 +108,8 @@ fn each_invalid_setting_is_reported_and_keeps_its_default() {
         ("end_silence_ms = 20", "end_silence_ms"),
         ("primary_language = \"fr\"", "primary_language"),
         ("microphone = \"\"", "microphone"),
+        ("wake_word = \"no\"", "wake_word"),
+        ("wake_word = 1", "wake_word"),
         ("apps = 1", "apps"),
         ("[apps]\nterminal = []", "apps.terminal"),
         ("[apps]\nterminal = [\"x\", 1]", "apps.terminal"),

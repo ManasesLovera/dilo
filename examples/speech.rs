@@ -286,7 +286,7 @@ fn numbers() -> Result<(), Failure> {
     let labels: Vec<u32> = LABELS.collect();
     let decoders = [Lang::Es, Lang::En].map(|lang| {
         let decoder = Decoder::start(lang, &vosk::model_dir(lang).ok_or("no HOME")?)?;
-        let phrases = vosk::grammar(lang, &config.apps, &labels, State::Listening);
+        let phrases = vosk::grammar(lang, &config.apps, &labels, State::Listening, true);
         decoder.set_grammar(phrases)?;
         Ok::<_, Failure>(decoder)
     });

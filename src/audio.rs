@@ -9,6 +9,7 @@
 //! comes back.
 
 use std::{
+    path::Path,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicI16, AtomicU64, AtomicUsize, Ordering},
@@ -294,6 +295,117 @@ impl<S: Source> Switcher<S> {
     }
 }
 
+/// Reads a 16 kHz mono 16-bit PCM WAV file for the fake test source.
+pub fn read_wav(path: &Path) -> Result<Vec<i16>, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
+    }
+    let mut format = None;
+    let mut data = None;
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap_or([0; 4])) as usize;
+        let start = at + 8;
+        let end = start.saturating_add(size).min(bytes.len());
+        if id == b"fmt " && end - start >= 16 {
+            let body = &bytes[start..end];
+            format = Some((
+                u16::from_le_bytes([body[0], body[1]]),
+                u16::from_le_bytes([body[2], body[3]]),
+                u32::from_le_bytes([body[4], body[5], body[6], body[7]]),
+                u16::from_le_bytes([body[14], body[15]]),
+            ));
+        } else if id == b"data" {
+            data = Some(&bytes[start..end]);
+        }
+        at = start + size + (size & 1);
+    }
+    let (audio_format, channels, rate, bits) = format.ok_or("WAV has no fmt chunk")?;
+    if audio_format != 1 || channels != 1 || rate != SAMPLE_RATE || bits != 16 {
+        return Err(format!(
+            "expected PCM 16-bit mono {SAMPLE_RATE} Hz, got format {audio_format}, {channels} channels, {rate} Hz, {bits} bits"
+        ));
+    }
+    let data = data.ok_or("WAV has no data chunk")?;
+    Ok(data
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect())
+}
+
+/// Sends the samples of a WAV file to the queue at microphone speed, after `start`.
+struct ReplaySource {
+    samples: Arc<Vec<i16>>,
+    start: Arc<AtomicBool>,
+}
+
+struct ReplayStream {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for ReplayStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Source for ReplaySource {
+    type Stream = ReplayStream;
+
+    fn device(&mut self, _: Option<&str>) -> Option<Device> {
+        Some(Device {
+            id: "fake-wav".into(),
+            name: "Synthetic WAV".into(),
+        })
+    }
+
+    fn open(
+        &mut self,
+        _: &Device,
+        mut writer: Writer,
+        _: Arc<AtomicBool>,
+    ) -> Result<Self::Stream, String> {
+        let samples = self.samples.clone();
+        let start = self.start.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let handle = thread::Builder::new()
+            .name("audio-wav".into())
+            .spawn(move || {
+                while !start.load(Ordering::Acquire) {
+                    if stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let began = Instant::now();
+                let mut due = Duration::ZERO;
+                for chunk in samples.chunks(FRAME_SAMPLES) {
+                    if stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    due += FRAME_TIME;
+                    let wait = (began + due).saturating_duration_since(Instant::now());
+                    if !wait.is_zero() {
+                        thread::sleep(wait);
+                    }
+                    writer.write(chunk);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(ReplayStream {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
 /// Microphone capture on its own thread. Dropping it stops the capture.
 pub struct Capture {
     stop: Arc<AtomicBool>,
@@ -301,6 +413,36 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Replays a WAV file at microphone speed after `start` becomes true. For tests
+    /// through the `DILO_FAKE_WAV` environment variable; no microphone is opened.
+    pub fn start_fake(
+        samples: Vec<i16>,
+        start: Arc<AtomicBool>,
+    ) -> std::io::Result<(Self, Reader)> {
+        let source = ReplaySource {
+            samples: Arc::new(samples),
+            start,
+        };
+        // A generous queue keeps synthetic replay intact when the test machine is
+        // loaded and the STT thread briefly falls behind real time.
+        let (mut switcher, reader) = Switcher::new(source, None, QUEUE_FRAMES * 30);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = thread::Builder::new().name("audio".into()).spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                switcher.check();
+                thread::park_timeout(CHECK_EVERY);
+            }
+        })?;
+        Ok((
+            Self {
+                stop,
+                thread: Some(thread),
+            },
+            reader,
+        ))
+    }
+
     /// See [`Switcher::new`] for `pinned`.
     pub fn start(pinned: Option<String>) -> std::io::Result<(Self, Reader)> {
         let (mut switcher, reader) = Switcher::new(Microphones::default(), pinned, QUEUE_FRAMES);

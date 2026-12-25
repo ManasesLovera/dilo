@@ -3,10 +3,12 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    env,
+    path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, Sender, SyncSender},
     },
     thread,
@@ -372,6 +374,9 @@ fn route_actions(
                             })
                             .outcome = Some(outcome);
                     }
+                    X11Request::OpenBox { id, .. } => {
+                        metrics.mark(*id, Step::ActionSent, now);
+                    }
                     X11Request::HideLabels => {}
                 }
                 let _ = x11_tx.send(request);
@@ -432,12 +437,33 @@ fn stt_thread(
     config: Config,
     generation: Generation,
 ) {
-    let (capture, reader) = match Capture::start(config.microphone.clone()) {
-        Ok(pair) => pair,
-        Err(error) => {
-            eprintln!("dilo: microphone unavailable: {error}");
-            return;
+    let mut start_audio = None;
+    let (capture, reader) = match env::var_os("DILO_FAKE_WAV") {
+        Some(path) => {
+            let samples = match crate::audio::read_wav(Path::new(&path)) {
+                Ok(samples) => samples,
+                Err(error) => {
+                    eprintln!("dilo: fake audio unavailable: {error}");
+                    return;
+                }
+            };
+            let start = Arc::new(AtomicBool::new(false));
+            start_audio = Some(start.clone());
+            match Capture::start_fake(samples, start) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("dilo: fake audio unavailable: {error}");
+                    return;
+                }
+            }
         }
+        None => match Capture::start(config.microphone.clone()) {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("dilo: microphone unavailable: {error}");
+                return;
+            }
+        },
     };
     // Do not load the speech models when there is no usable capture device.
     let deadline = Instant::now() + Duration::from_millis(800);
@@ -464,6 +490,9 @@ fn stt_thread(
             return;
         }
     };
+    if let Some(start) = start_audio {
+        start.store(true, Ordering::Release);
+    }
     let _capture = capture;
     if let Err(error) = stt::run(listener, reader, &requests, |event| {
         let _ = incoming.send(Incoming::Core(CoreEvent::Stt(event)));
@@ -610,8 +639,14 @@ fn io_thread(
                     }
                 }
                 Some(client) = client_rx.recv() => {
-                    let Request { command } = client.request;
-                    if command.trim().is_empty() {
+                    let Request { command, open_box } = client.request;
+                    if open_box {
+                        let id = CommandId::next();
+                        pending_clients.insert(id, client.reply);
+                        let _ = incoming.send(Incoming::Core(CoreEvent::Io(
+                            IoEvent::OpenBox { id },
+                        )));
+                    } else if command.trim().is_empty() {
                         let _ = client.reply.send(Reply::Error {
                             message: "empty command".into(),
                         });
@@ -759,10 +794,15 @@ fn x11_thread(
     refresh_active(&x, &mut ui, &incoming, false);
     let _ = ready.send(Ok(()));
 
+    // Wake every millisecond while handling input, then back off to 10 ms when idle
+    // so the polling loop does not spend measurable CPU during silence.
+    let mut idle = 0u32;
     loop {
+        let mut worked = false;
         loop {
             match requests.try_recv() {
                 Ok(request) => {
+                    worked = true;
                     handle_x11_request(
                         &x,
                         &overlay,
@@ -781,6 +821,7 @@ fn x11_thread(
         loop {
             match x.poll_event() {
                 Ok(Some(event)) => {
+                    worked = true;
                     let _ = handle_x11_event(&x, &overlay, &mut ui, event, active_atom, &incoming);
                 }
                 Ok(None) => break,
@@ -790,7 +831,15 @@ fn x11_thread(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(1));
+        if worked {
+            idle = 0;
+            thread::sleep(Duration::from_millis(1));
+        } else if idle < 4 {
+            idle += 1;
+            thread::sleep(Duration::from_millis(1));
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -935,16 +984,9 @@ fn handle_x11_event(
         }
         Event::KeyPress(key) => {
             if x.is_hotkey(&event) {
-                if ui.box_open {
-                    close_box(x, overlay, ui, false, key.time);
-                    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::TypedBox {
-                        open: false,
-                    })));
-                } else if open_box(x, overlay, ui, key.time) {
-                    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::TypedBox {
-                        open: true,
-                    })));
-                }
+                // Super+Space toggles voice listening; the typed box opens with
+                // `dilo box`.
+                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Hotkey)));
                 return Ok(());
             }
             if !ui.box_open {
@@ -1116,6 +1158,23 @@ fn handle_x11_request(
             ui.last_labels.clear();
             ui.last_notice = None;
             let _ = overlay.clear();
+        }
+        X11Request::OpenBox {
+            id,
+            generation: request_generation,
+        } => {
+            if !generation.is_current(request_generation) {
+                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
+                return;
+            }
+            if ui.box_open || open_box(x, overlay, ui, CURRENT_TIME) {
+                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Done {
+                    id,
+                    at: Instant::now(),
+                })));
+            } else {
+                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
+            }
         }
         X11Request::Perform {
             id,

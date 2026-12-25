@@ -144,6 +144,7 @@ impl Core {
             Event::X11(X11Event::Typed { id, text }) | Event::Io(IoEvent::Typed { id, text }) => {
                 self.typed(id, &text, now, &mut out)
             }
+            Event::Io(IoEvent::OpenBox { id }) => self.open_box(id, now, &mut out),
             Event::X11(X11Event::WindowChanged) => self.forget_labels(&mut out),
             Event::X11(X11Event::UseHerdr {
                 id,
@@ -285,6 +286,17 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Opens the typed-command box and activates listening like the box hotkey did.
+    fn open_box(&mut self, id: CommandId, now: Instant, out: &mut Vec<Action>) {
+        if self.state == State::Dictating {
+            self.cancel(now, out);
+        }
+        let generation = self.generation.current();
+        out.push(Action::Parsed { id, kind: "box" });
+        out.push(Action::X11(X11Request::OpenBox { id, generation }));
+        self.set_state(State::Listening, now, out);
     }
 
     /// A typed command is explicit, so it also works while idle. It never starts
