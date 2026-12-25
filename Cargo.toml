@@ -1,0 +1,12 @@
+[package]
+name = "dilo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A voice remote control for the Linux desktop"
+license = "MIT"
+repository = "https://github.com/ManasesLovera/dilo"
+publish = false
+
+[dependencies]
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
