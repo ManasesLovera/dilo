@@ -2,9 +2,10 @@
 
 use std::{env, process::ExitCode};
 
-use dilo::{command, config};
+use dilo::{browser, command, config};
 
-const USAGE: &str = "usage: dilo <run | cmd \"<command>\" | native-host>";
+const USAGE: &str =
+    "usage: dilo <run | cmd \"<command>\" | native-host | install-native-host [--dir <dir>]>";
 
 /// Exit status for wrong usage or an unknown command.
 const BAD_INPUT: u8 = 2;
@@ -29,12 +30,17 @@ fn main() -> ExitCode {
             not_implemented("cmd")
         }
         // Browsers pass their own arguments to a native messaging host.
-        ["native-host", ..] => not_implemented("native-host"),
+        ["native-host", args @ ..] => browser::native_host(&owned(args)),
+        ["install-native-host", args @ ..] => browser::install_native_host(&owned(args)),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(BAD_INPUT)
         }
     }
+}
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
 fn load_config() -> config::Config {

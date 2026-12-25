@@ -50,6 +50,37 @@ These are design requirements for the first version:
 - Dilo never presses Enter by itself after typing or dictation.
 - Destructive actions, such as closing a window, need confirmation.
 
+## Chrome extension
+
+The extension in `extension/` numbers the visible links, buttons and inputs of the
+active tab, draws the labels and activates a numbered element itself. It covers
+open shadow DOM and permitted iframes. It sends only numbers, rectangles and
+fixed reasons to Dilo: no page text and no URLs. It is Manifest V3 with no build
+step and asks only for the `nativeMessaging` permission. A fixed public key in the
+manifest keeps the extension ID at `kdchdaofgggjglobnkgpfcdfjdpcnnno`; the private
+key is not in the repository.
+
+### Installing the native messaging host
+
+Chrome reaches Dilo through a native messaging host that forwards messages to a
+Unix socket at `$XDG_RUNTIME_DIR/dilo/browser.sock` with mode 0600. Nothing listens
+on a network port. Install the host manifest and its launcher script with:
+
+```bash
+dilo install-native-host
+```
+
+It writes `com.manaseslovera.dilo.json` and the `dilo-native-host` launcher into
+`$XDG_CONFIG_HOME/google-chrome/NativeMessagingHosts`, or
+`~/.config/google-chrome/NativeMessagingHosts` when `XDG_CONFIG_HOME` is unset,
+and prints the manifest path. `--dir <directory>` writes to another directory
+instead. Then load `extension/` from `chrome://extensions` with Developer mode on.
+
+`dilo native-host <origin>` is the relay Chrome starts from that manifest; do not
+run it by hand. It accepts only the Dilo extension's origin and refuses every other
+extension ID, then relays messages between Chrome and Dilo until either side
+closes.
+
 ## Roadmap
 
 | Milestone | Result |
