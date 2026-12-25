@@ -11,7 +11,7 @@ use std::{
 };
 
 /// Identifies one utterance or typed command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CommandId(u64);
 
 impl CommandId {
@@ -142,6 +142,32 @@ impl Metrics {
             Some(end.saturating_duration_since(start))
         });
         Stats::of(samples.collect())
+    }
+
+    /// One line per recorded command with its type, engine, result and step
+    /// offsets. It contains no spoken text, audio or page content.
+    pub fn log(&self) -> String {
+        let mut out = String::new();
+        for record in &self.records {
+            let mut first: Option<Instant> = None;
+            let mut steps = String::new();
+            for step in STEPS {
+                if let Some(mark) = record.marks[step as usize] {
+                    let base = *first.get_or_insert(mark);
+                    if !steps.is_empty() {
+                        steps.push(',');
+                    }
+                    let offset = mark.saturating_duration_since(base).as_secs_f64() * 1000.0;
+                    let _ = write!(steps, "{step:?}+{offset:.2}ms");
+                }
+            }
+            let _ = writeln!(
+                out,
+                "command {:?} kind={} engine={} result={} {steps}",
+                record.id, record.kind, record.engine, record.result
+            );
+        }
+        out
     }
 
     /// One line per step with data.

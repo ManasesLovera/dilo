@@ -102,9 +102,39 @@ pub enum SttRequest {
     StartDictation { generation: u64 },
 }
 
+/// The active window as the X11 thread sees it, for scans and grid fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveWindowInfo {
+    pub pid: u32,
+    pub class: String,
+    /// Client area in X11 root coordinates.
+    pub geometry: Rect,
+}
+
+/// A fixed, localized-safe message drawn by the overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// Terminals have no labels; typing and keys still work.
+    Terminal,
+}
+
+impl Notice {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Terminal => "Terminal: no labels here; use typing and keys",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum X11Event {
     Hotkey,
+    /// The small typed-command box opened or was cancelled.
+    TypedBox {
+        open: bool,
+    },
+    /// The active window changed or its client area moved or resized.
+    ActiveWindow(ActiveWindowInfo),
     /// A line from the typed-command box.
     Typed {
         id: CommandId,
@@ -122,6 +152,10 @@ pub enum X11Event {
     Done {
         id: CommandId,
         at: Instant,
+    },
+    /// Work was skipped because its generation is stale. The core ignores it.
+    Cancelled {
+        id: CommandId,
     },
 }
 
@@ -149,6 +183,7 @@ pub enum X11Request {
         id: CommandId,
         generation: u64,
         labels: Vec<Label>,
+        notice: Option<Notice>,
     },
     HideLabels,
     Perform {
@@ -185,6 +220,7 @@ pub enum IoRequest {
         id: CommandId,
         generation: u64,
         scan: u64,
+        window: Option<ActiveWindowInfo>,
     },
     /// Lay out a finer grid inside `area`.
     ZoomGrid {
@@ -218,8 +254,45 @@ pub enum IoRequest {
     },
     /// Show the state in the status icon.
     Status(State),
+    /// Answer a waiting `dilo cmd` client.
+    Complete { id: CommandId, outcome: Outcome },
     /// Abort requests in flight.
     Cancel,
+}
+
+/// What a typed command ended up doing, for `dilo cmd` and metrics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Labels { count: usize },
+    Grid { count: usize },
+    Notice,
+    Zoomed { count: usize },
+    Clicked,
+    Executed(&'static str),
+    Stopped,
+    Rejected(Rejection),
+    Cancelled,
+}
+
+impl Outcome {
+    /// A short line with no spoken text, printed by `dilo cmd`.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Labels { count } => format!("labels: {count}"),
+            Self::Grid { count } => format!("grid: {count}"),
+            Self::Notice => "notice: terminal".into(),
+            Self::Zoomed { count } => format!("zoomed: {count}"),
+            Self::Clicked => "clicked".into(),
+            Self::Executed(kind) => format!("{kind}: ok"),
+            Self::Stopped => "stopped".into(),
+            Self::Rejected(reason) => format!("rejected: {}", reason.name()),
+            Self::Cancelled => "cancelled".into(),
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        !matches!(self, Self::Rejected(_) | Self::Cancelled)
+    }
 }
 
 /// Why nothing ran.
@@ -235,6 +308,18 @@ pub enum Rejection {
     DictationFailed,
 }
 
+impl Rejection {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NotACommand => "not a command",
+            Self::Stale => "stale",
+            Self::NotListening => "not listening",
+            Self::UnknownLabel => "unknown label",
+            Self::DictationFailed => "dictation failed",
+        }
+    }
+}
+
 /// Output of the core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -248,6 +333,12 @@ pub enum Action {
     },
     /// For metrics and user feedback.
     Rejected {
+        id: CommandId,
+        reason: Rejection,
+    },
+    /// Work that was waiting (for example a scan) was superseded or cancelled.
+    /// Completes a waiting client only if its command is still pending.
+    Cancelled {
         id: CommandId,
         reason: Rejection,
     },

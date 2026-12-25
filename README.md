@@ -9,8 +9,9 @@ dictation and is designed to work hands-free.
 Dilo is not an AI agent. No language model decides what to do: commands are matched
 against a fixed list.
 
-> **Status: planning.** There is no application code yet. See [PLAN.md](PLAN.md) for
-> the design, milestones and open decisions.
+> **Status: early development.** M1 works end to end through the Super+Space typed
+> command box and `dilo cmd "..."`; voice, dictation and browser integration are still
+> in progress. See [PLAN.md](PLAN.md) for the design, milestones and open decisions.
 
 ## Planned commands
 
@@ -29,6 +30,10 @@ against a fixed list.
 | `siguiente pestaña`, `pestaña anterior` | Switch tabs |
 | `cierra pestaña` | Close the tab |
 | `para` | Cancel everything |
+
+### Chrome accessibility flag
+
+Chrome exposes no clickable elements to AT-SPI unless it is started with `--force-renderer-accessibility`. Dilo's built-in `chrome` and `navegador` app aliases include that flag, and Dilo adds it when launching any Chrome binary through an app alias (`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser` or `chrome`) unless it is already present. This is Dilo's own launcher: no system file is edited. If you start Chrome outside Dilo with your own user-level launcher, add the same flag there.
 
 ## Planned design
 

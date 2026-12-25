@@ -1,6 +1,6 @@
 //! Transparent, override-redirect Cairo overlay with an empty input shape.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use cairo::{Context, Format, ImageSurface};
 use x11rb::{
@@ -12,6 +12,8 @@ use super::{Result, X11, X11Error};
 use crate::labels::{Label, Rect};
 
 const MAX_PUT_IMAGE_BYTES: usize = 60_000;
+/// Extra pixels around each label rectangle to cover its circle and antialiasing.
+const LABEL_MARGIN: i32 = 30;
 
 struct CachedFrame {
     stride: usize,
@@ -26,6 +28,40 @@ pub struct Overlay<'a> {
     width: u16,
     height: u16,
     frame: RefCell<CachedFrame>,
+    /// Screen area that currently holds drawn pixels, for clearing and Expose.
+    content: Cell<Option<Rect>>,
+}
+
+fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let left = a.x.min(b.x);
+            let top = a.y.min(b.y);
+            let right =
+                a.x.saturating_add_unsigned(a.width)
+                    .max(b.x.saturating_add_unsigned(b.width));
+            let bottom =
+                a.y.saturating_add_unsigned(a.height)
+                    .max(b.y.saturating_add_unsigned(b.height));
+            Some(Rect {
+                x: left,
+                y: top,
+                width: u32::try_from(right.saturating_sub(left)).unwrap_or(0),
+                height: u32::try_from(bottom.saturating_sub(top)).unwrap_or(0),
+            })
+        }
+        (Some(rect), None) | (None, Some(rect)) => Some(rect),
+        (None, None) => None,
+    }
+}
+
+fn expand(rect: Rect, by: i32) -> Rect {
+    Rect {
+        x: rect.x.saturating_sub(by),
+        y: rect.y.saturating_sub(by),
+        width: rect.width.saturating_add((by.max(0) as u32) * 2),
+        height: rect.height.saturating_add((by.max(0) as u32) * 2),
+    }
 }
 
 impl<'a> Overlay<'a> {
@@ -104,6 +140,7 @@ impl<'a> Overlay<'a> {
                 stride,
                 pixels: vec![0; stride * height as usize],
             }),
+            content: Cell::new(None),
         })
     }
 
@@ -124,9 +161,66 @@ impl<'a> Overlay<'a> {
         Ok(())
     }
 
+    fn clip(&self, rect: Rect) -> Option<Rect> {
+        let left = rect.x.max(0);
+        let top = rect.y.max(0);
+        let right = rect
+            .x
+            .saturating_add_unsigned(rect.width)
+            .min(i32::from(self.width));
+        let bottom = rect
+            .y
+            .saturating_add_unsigned(rect.height)
+            .min(i32::from(self.height));
+        let width = u32::try_from(right.saturating_sub(left)).ok()?;
+        let height = u32::try_from(bottom.saturating_sub(top)).ok()?;
+        (width > 0 && height > 0).then_some(Rect {
+            x: left,
+            y: top,
+            width,
+            height,
+        })
+    }
+
+    fn content_bounds(&self, labels: &[Label], notice: Option<&str>) -> Option<Rect> {
+        let mut bounds: Option<Rect> = None;
+        for label in labels {
+            bounds = union(bounds, Some(expand(label.rect, LABEL_MARGIN)));
+        }
+        if let Some(text) = notice {
+            let box_w = ((text.chars().count() as f64 * 11.0 + 44.0)
+                .min((f64::from(self.width) - 40.0).max(40.0))) as u32
+                + 4;
+            bounds = union(
+                bounds,
+                Some(Rect {
+                    x: 18,
+                    y: 18,
+                    width: box_w,
+                    height: 50,
+                }),
+            );
+        }
+        bounds
+    }
+
+    /// Draws the labels and optional notice. Only the changed screen rectangle is
+    /// uploaded, so a couple of small labels do not repaint the whole screen.
     pub fn draw(&self, labels: &[Label], notice: Option<&str>) -> Result<()> {
+        let new_content = self.content_bounds(labels, notice);
+        let old_content = self.content.get();
+        let dirty = union(old_content, new_content).and_then(|rect| self.clip(rect));
+        let Some(dirty) = dirty else {
+            return Ok(());
+        };
+        self.draw_region(dirty, labels, notice)?;
+        self.content.set(new_content);
+        Ok(())
+    }
+
+    fn draw_region(&self, dirty: Rect, labels: &[Label], notice: Option<&str>) -> Result<()> {
         let mut surface =
-            ImageSurface::create(Format::ARgb32, self.width.into(), self.height.into())
+            ImageSurface::create(Format::ARgb32, dirty.width as i32, dirty.height as i32)
                 .map_err(|e| X11Error::Reply(e.to_string()))?;
         {
             let cr = Context::new(&surface).map_err(|e| X11Error::Reply(e.to_string()))?;
@@ -135,6 +229,8 @@ impl<'a> Overlay<'a> {
             cr.paint().map_err(|e| X11Error::Reply(e.to_string()))?;
             cr.set_operator(cairo::Operator::Over);
 
+            let offset_x = f64::from(dirty.x);
+            let offset_y = f64::from(dirty.y);
             cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
             cr.set_font_size(14.0);
             for label in labels {
@@ -145,11 +241,13 @@ impl<'a> Overlay<'a> {
                     .map_err(|e| X11Error::Reply(e.to_string()))?;
                 let radius = (ext.width() * 0.5 + 7.0).max(13.0);
                 let cx = (x as f64 + radius)
-                    .min(self.width as f64 - radius)
-                    .max(radius);
+                    .min(f64::from(self.width) - radius)
+                    .max(radius)
+                    - offset_x;
                 let cy = (y as f64 + radius)
-                    .min(self.height as f64 - radius)
-                    .max(radius);
+                    .min(f64::from(self.height) - radius)
+                    .max(radius)
+                    - offset_y;
 
                 cr.set_source_rgba(0.08, 0.08, 0.1, 0.80);
                 cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
@@ -169,20 +267,89 @@ impl<'a> Overlay<'a> {
                 let ext = cr
                     .text_extents(text)
                     .map_err(|e| X11Error::Reply(e.to_string()))?;
-                let box_w = (ext.width() + 28.0).min(self.width as f64 - 40.0).max(40.0);
+                let box_w = (ext.width() + 28.0)
+                    .min(f64::from(self.width) - 40.0)
+                    .max(40.0);
                 let box_h = 44.0;
                 cr.set_source_rgba(0.04, 0.04, 0.07, 0.86);
-                cr.rectangle(20.0, 20.0, box_w, box_h);
+                cr.rectangle(20.0 - offset_x, 20.0 - offset_y, box_w, box_h);
                 cr.fill().map_err(|e| X11Error::Reply(e.to_string()))?;
 
                 cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
                 cr.move_to(
-                    34.0 - ext.x_bearing(),
-                    20.0 + (box_h - ext.height()) * 0.5 - ext.y_bearing(),
+                    34.0 - offset_x - ext.x_bearing(),
+                    20.0 - offset_y + (box_h - ext.height()) * 0.5 - ext.y_bearing(),
                 );
                 cr.show_text(text)
                     .map_err(|e| X11Error::Reply(e.to_string()))?;
             }
+        }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().map_err(|e| X11Error::Reply(e.to_string()))?;
+        self.upload_region(&data, stride, dirty)?;
+        {
+            let mut frame = self.frame.borrow_mut();
+            let row_bytes = dirty.width as usize * 4;
+            for row in 0..dirty.height as usize {
+                let src = row * stride;
+                let dst = (dirty.y as usize + row) * frame.stride + dirty.x as usize * 4;
+                frame.pixels[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws the small typed-command box near the top of the screen. The overlay
+    /// keeps its empty input region, so the active window does not change.
+    pub fn draw_box(&self, text: &str) -> Result<()> {
+        let mut surface =
+            ImageSurface::create(Format::ARgb32, self.width.into(), self.height.into())
+                .map_err(|e| X11Error::Reply(e.to_string()))?;
+        let box_rect;
+        {
+            let cr = Context::new(&surface).map_err(|e| X11Error::Reply(e.to_string()))?;
+            cr.set_operator(cairo::Operator::Source);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+            cr.paint().map_err(|e| X11Error::Reply(e.to_string()))?;
+            cr.set_operator(cairo::Operator::Over);
+
+            let box_w: f64 = 560.0_f64.min((f64::from(self.width) - 32.0).max(120.0));
+            let box_h: f64 = 46.0;
+            let box_x: f64 = ((f64::from(self.width) - box_w) * 0.5).max(0.0);
+            let box_y: f64 = 28.0;
+            box_rect = Some(Rect {
+                x: box_x.floor() as i32 - 2,
+                y: box_y.floor() as i32 - 2,
+                width: box_w.ceil() as u32 + 4,
+                height: box_h.ceil() as u32 + 4,
+            });
+
+            cr.set_source_rgba(0.06, 0.06, 0.09, 0.92);
+            cr.rectangle(box_x, box_y, box_w, box_h);
+            cr.fill().map_err(|e| X11Error::Reply(e.to_string()))?;
+            cr.set_source_rgba(0.45, 0.62, 1.0, 0.95);
+            cr.set_line_width(1.5);
+            cr.rectangle(box_x + 0.75, box_y + 0.75, box_w - 1.5, box_h - 1.5);
+            cr.stroke().map_err(|e| X11Error::Reply(e.to_string()))?;
+
+            let shown = format!("> {text}");
+            cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+            cr.set_font_size(18.0);
+            let ext = cr
+                .text_extents(&shown)
+                .map_err(|e| X11Error::Reply(e.to_string()))?;
+            let text_x = box_x + 14.0;
+            let text_y = box_y + (box_h + ext.height()) * 0.5 - 2.0;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            cr.move_to(text_x, text_y);
+            cr.show_text(&shown)
+                .map_err(|e| X11Error::Reply(e.to_string()))?;
+
+            let caret_x = text_x + ext.x_advance().max(0.0) + 2.0;
+            cr.set_source_rgba(0.45, 0.62, 1.0, 1.0);
+            cr.rectangle(caret_x, box_y + 12.0, 2.0, box_h - 24.0);
+            cr.fill().map_err(|e| X11Error::Reply(e.to_string()))?;
         }
         surface.flush();
         let stride = surface.stride() as usize;
@@ -192,6 +359,7 @@ impl<'a> Overlay<'a> {
             stride,
             pixels: data.to_vec(),
         });
+        self.content.set(box_rect.and_then(|rect| self.clip(rect)));
         Ok(())
     }
 
@@ -210,6 +378,48 @@ impl<'a> Overlay<'a> {
 
     pub fn clear(&self) -> Result<()> {
         self.draw(&[], None)
+    }
+
+    fn upload_region(&self, data: &[u8], stride: usize, dirty: Rect) -> Result<()> {
+        if stride == 0 || dirty.width == 0 || dirty.height == 0 {
+            return Ok(());
+        }
+        let gc = self.x.conn.generate_id()?;
+        self.x
+            .conn
+            .create_gc(gc, self.window, &CreateGCAux::new())?
+            .check()?;
+        let row_stride = dirty.width as usize * 4;
+        let row_bytes = dirty.width as usize * 4;
+        let rows_per_request = (MAX_PUT_IMAGE_BYTES / row_bytes.max(1))
+            .max(1)
+            .min(dirty.height as usize);
+        let result = (|| -> Result<()> {
+            for y in (0..dirty.height as usize).step_by(rows_per_request) {
+                let rows = rows_per_request.min(dirty.height as usize - y);
+                let start = y * stride;
+                let end = start + rows * row_stride;
+                self.x
+                    .conn
+                    .put_image(
+                        ImageFormat::Z_PIXMAP,
+                        self.window,
+                        gc,
+                        dirty.width as u16,
+                        rows as u16,
+                        dirty.x as i16,
+                        (dirty.y as usize + y) as i16,
+                        0,
+                        32,
+                        &data[start..end],
+                    )?
+                    .check()?;
+            }
+            Ok(())
+        })();
+        let _ = self.x.conn.free_gc(gc);
+        let _ = self.x.conn.flush();
+        result
     }
 
     fn upload(&self, data: &[u8], stride: usize) -> Result<()> {

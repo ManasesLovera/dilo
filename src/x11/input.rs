@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     sync::{
         Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -60,6 +60,14 @@ struct MappingRestore {
 static NEXT_MAP_ID: AtomicU64 = AtomicU64::new(1);
 static MAPPING_RESTORES: OnceLock<Mutex<Vec<MappingRestore>>> = OnceLock::new();
 static SIGNAL_HANDLER: OnceLock<()> = OnceLock::new();
+static DEFER_SIGNAL_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// Lets the runtime handle SIGINT and SIGTERM and exit cleanly. The signal handler
+/// installed with the temporary Unicode map then only restores the keyboard map;
+/// dropping [`Input`] restores it again when the runtime shuts down.
+pub fn defer_signal_exit() {
+    DEFER_SIGNAL_EXIT.store(true, Ordering::SeqCst);
+}
 
 fn mapping_restores() -> &'static Mutex<Vec<MappingRestore>> {
     MAPPING_RESTORES.get_or_init(|| Mutex::new(Vec::new()))
@@ -130,8 +138,11 @@ fn install_signal_handler() {
         let _ = thread::Builder::new()
             .name("dilo-x11-signal".into())
             .spawn(move || {
-                if let Some(signal) = signals.forever().next() {
+                for signal in signals.forever() {
                     restore_all_mappings();
+                    if DEFER_SIGNAL_EXIT.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let _ = signal_hook::low_level::emulate_default_handler(signal);
                     std::process::exit(128 + signal);
                 }
@@ -344,6 +355,23 @@ fn named_keysym(name: &str) -> Option<u32> {
         "down" | "arrowdown" => 0xff54,
         "left" | "arrowleft" => 0xff51,
         "right" | "arrowright" => 0xff53,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "page_up" | "pageup" => 0xff55,
+        "page_down" | "pagedown" => 0xff56,
+        "insert" => 0xff63,
+        "f1" => 0xffbe,
+        "f2" => 0xffbf,
+        "f3" => 0xffc0,
+        "f4" => 0xffc1,
+        "f5" => 0xffc2,
+        "f6" => 0xffc3,
+        "f7" => 0xffc4,
+        "f8" => 0xffc5,
+        "f9" => 0xffc6,
+        "f10" => 0xffc7,
+        "f11" => 0xffc8,
+        "f12" => 0xffc9,
         "control" | "ctrl" | "control_l" => 0xffe3,
         "control_r" => 0xffe4,
         "shift" | "shift_l" => KEYSYM_SHIFT_L,

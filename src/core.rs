@@ -14,10 +14,10 @@ use std::{
 use crate::{
     command::{self, Apps, Command, Lang, Preference},
     config::Config,
-    labels::{Label, Target},
+    labels::{Label, Target, grid},
     messages::{
-        Action, Event, Input, IoEvent, IoRequest, Rejection, Spoken, SttEvent, SttRequest,
-        X11Event, X11Request,
+        Action, ActiveWindowInfo, Event, Input, IoEvent, IoRequest, Notice, Rejection, Spoken,
+        SttEvent, SttRequest, X11Event, X11Request,
     },
     metrics::CommandId,
 };
@@ -67,9 +67,15 @@ pub struct Core {
     /// The state to return to when dictation ends.
     after_dictation: State,
     labels: Vec<Label>,
+    /// The active window, sent by the X11 thread, for scans and grid fallback.
+    window: Option<ActiveWindowInfo>,
+    /// Whether the overlay currently shows labels or a notice.
+    overlay_visible: bool,
     /// Number of the latest scan requested.
     scans: u64,
     scan_pending: bool,
+    /// Command waiting for the latest scan, so it can be settled if dropped.
+    scan_id: Option<CommandId>,
 }
 
 impl Core {
@@ -90,8 +96,11 @@ impl Core {
             speaking: false,
             after_dictation: State::Idle,
             labels: Vec::new(),
+            window: None,
+            overlay_visible: false,
             scans: 0,
             scan_pending: false,
+            scan_id: None,
         }
     }
 
@@ -114,12 +123,24 @@ impl Core {
             self.set_state(State::Idle, now, &mut out);
         }
         match event {
-            Event::Tick | Event::X11(X11Event::Done { .. }) => {}
+            Event::Tick
+            | Event::X11(X11Event::Done { .. })
+            | Event::X11(X11Event::Cancelled { .. }) => {}
             Event::Stt(event) => self.stt(event, now, &mut out),
             Event::X11(X11Event::Hotkey) => match self.state {
                 State::Idle => self.set_state(State::Listening, now, &mut out),
                 State::Listening | State::Dictating => self.cancel(now, &mut out),
             },
+            // The typed box is modal UI: opening it activates listening without
+            // toggling, and cancelling it stops everything and returns to idle.
+            Event::X11(X11Event::TypedBox { open: true }) => {
+                if self.state == State::Dictating {
+                    self.cancel(now, &mut out);
+                }
+                self.set_state(State::Listening, now, &mut out);
+            }
+            Event::X11(X11Event::TypedBox { open: false }) => self.cancel(now, &mut out),
+            Event::X11(X11Event::ActiveWindow(window)) => self.window = Some(window),
             Event::X11(X11Event::Typed { id, text }) | Event::Io(IoEvent::Typed { id, text }) => {
                 self.typed(id, &text, now, &mut out)
             }
@@ -146,17 +167,31 @@ impl Core {
                 let wanted = self.scan_pending && scan == self.scans;
                 if wanted && self.generation.is_current(generation) {
                     self.scan_pending = false;
+                    self.scan_id = None;
+                    let (labels, notice) = if labels.is_empty() {
+                        match self.window.as_ref() {
+                            Some(window) if is_terminal_class(&window.class) => {
+                                (Vec::new(), Some(Notice::Terminal))
+                            }
+                            Some(window) => (grid::cells(window.geometry, 0), None),
+                            None => (Vec::new(), None),
+                        }
+                    } else {
+                        (labels, None)
+                    };
                     self.labels = labels;
+                    self.overlay_visible = !self.labels.is_empty() || notice.is_some();
                     let numbers = self.labels.iter().map(|label| label.number).collect();
                     out.push(Action::X11(X11Request::ShowLabels {
                         id,
                         generation,
                         labels: self.labels.clone(),
+                        notice,
                     }));
                     out.push(Action::Stt(SttRequest::SetLabels(numbers)));
                     // The user gets the whole timeout to read the labels.
                     self.set_state(self.state, now, &mut out);
-                    if self.state == State::Idle && !self.labels.is_empty() {
+                    if self.state == State::Idle && self.overlay_visible {
                         self.labels_deadline = Some(now + self.timeout);
                     }
                 }
@@ -280,11 +315,12 @@ impl Core {
         let input = match command {
             Command::Labels => {
                 self.forget_labels(out);
-                let scan = self.next_scan();
+                let scan = self.next_scan(id, out);
                 out.push(Action::Io(IoRequest::Scan {
                     id,
                     generation,
                     scan,
+                    window: self.window.clone(),
                 }));
                 None
             }
@@ -302,7 +338,7 @@ impl Core {
                         Some(Input::Click { x, y })
                     }
                     Target::Zoom { level } => {
-                        let scan = self.next_scan();
+                        let scan = self.next_scan(id, out);
                         out.push(Action::Io(IoRequest::ZoomGrid {
                             id,
                             generation,
@@ -336,7 +372,7 @@ impl Core {
                             out.push(Action::Io(IoRequest::Open {
                                 id,
                                 generation,
-                                argv: argv.clone(),
+                                argv: crate::config::chrome_argv(argv),
                             }));
                         }
                         None
@@ -359,8 +395,9 @@ impl Core {
     fn cancel(&mut self, now: Instant, out: &mut Vec<Action>) {
         self.generation.cancel();
         self.labels.clear();
+        self.overlay_visible = false;
         self.labels_deadline = None;
-        self.scan_pending = false;
+        self.abandon_scan(out);
         // Sent even if the core knows of no labels: "stop" must leave a clean screen.
         out.push(Action::X11(X11Request::HideLabels));
         out.push(Action::Stt(SttRequest::SetLabels(Vec::new())));
@@ -385,24 +422,61 @@ impl Core {
 
     /// Hides the labels and ignores any scan in progress.
     fn forget_labels(&mut self, out: &mut Vec<Action>) {
-        self.scan_pending = false;
+        self.abandon_scan(out);
         self.labels_deadline = None;
-        if !self.labels.is_empty() {
+        if self.overlay_visible || !self.labels.is_empty() {
             self.labels.clear();
+            self.overlay_visible = false;
             out.push(Action::X11(X11Request::HideLabels));
             out.push(Action::Stt(SttRequest::SetLabels(Vec::new())));
         }
     }
 
-    fn next_scan(&mut self) -> u64 {
+    /// Drops any scan still waiting and tells the runtime so a `dilo cmd`
+    /// client does not wait forever.
+    fn abandon_scan(&mut self, out: &mut Vec<Action>) {
+        if let Some(id) = self.scan_id.take()
+            && self.scan_pending
+        {
+            out.push(Action::Cancelled {
+                id,
+                reason: Rejection::Stale,
+            });
+        }
+        self.scan_pending = false;
+    }
+
+    fn next_scan(&mut self, id: CommandId, out: &mut Vec<Action>) -> u64 {
+        self.abandon_scan(out);
         self.scans += 1;
         self.scan_pending = true;
+        self.scan_id = Some(id);
         self.scans
     }
 
     fn dictating(&self, generation: u64) -> bool {
         self.state == State::Dictating && self.generation.is_current(generation)
     }
+}
+
+/// Window classes that are terminals and never get labels.
+pub fn is_terminal_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "ptyxis"
+            | "org.gnome.ptyxis"
+            | "gnome-terminal"
+            | "org.gnome.terminal"
+            | "xfce4-terminal"
+            | "xterm"
+            | "uxterm"
+            | "alacritty"
+            | "kitty"
+            | "foot"
+            | "org.wezfurlong.wezterm"
+            | "tilix"
+            | "konsole"
+    )
 }
 
 fn perform(id: CommandId, generation: u64, input: Input) -> Action {

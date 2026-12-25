@@ -4,10 +4,10 @@ use dilo::{
     command::{Lang, Recognition, Tab},
     config::Config,
     core::{Core, Generation, State},
-    labels::{Label, Rect, Target},
+    labels::{Label, Rect, Target, grid},
     messages::{
-        Action, Audio, Event, Input, IoEvent, IoRequest, Rejection, SpeechTimes, Spoken, SttEvent,
-        SttRequest, X11Event, X11Request,
+        Action, ActiveWindowInfo, Audio, Event, Input, IoEvent, IoRequest, Notice, Rejection,
+        SpeechTimes, Spoken, SttEvent, SttRequest, X11Event, X11Request,
     },
     metrics::CommandId,
 };
@@ -598,4 +598,214 @@ fn the_language_that_showed_the_labels_settles_numbers() {
             }
         ]
     ));
+}
+
+fn window(class: &str, geometry: Rect) -> Event {
+    Event::X11(X11Event::ActiveWindow(ActiveWindowInfo {
+        pid: 42,
+        class: class.into(),
+        geometry,
+    }))
+}
+
+fn shown_labels(actions: &[Action]) -> Option<(&[Label], Option<Notice>)> {
+    actions.iter().find_map(|action| match action {
+        Action::X11(X11Request::ShowLabels { labels, notice, .. }) => {
+            Some((labels.as_slice(), *notice))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn empty_scan_falls_back_to_grid_over_the_active_window() {
+    let mut rig = Rig::new();
+    let area = Rect {
+        x: 100,
+        y: 50,
+        width: 800,
+        height: 600,
+    };
+    rig.send(window("Editor", area));
+    let (generation, scan) = scan_of(&rig.typed("etiquetas"));
+    let actions = rig.scanned(generation, scan, &[]);
+    let (labels, notice) = shown_labels(&actions).expect("grid labels shown");
+    assert_eq!(notice, None);
+    assert_eq!(labels.len(), 48);
+    assert_eq!(labels[0].rect, grid::cells(area, 0)[0].rect);
+    assert_eq!(labels[0].target, Target::Zoom { level: 1 });
+
+    // Zoom into cell 1 twice, then click the third-level cell.
+    let actions = rig.typed("clic 1");
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::Io(IoRequest::ZoomGrid { area: a, level: 1, .. }) if *a == labels[0].rect
+    )));
+    let (generation, scan) = scan_of(&actions);
+    let actions = rig.scanned(generation, scan, &grid::cells(labels[0].rect, 1));
+    let (level1, _) = shown_labels(&actions).expect("level 1 grid");
+    assert_eq!(level1.len(), 12);
+    assert_eq!(level1[0].target, Target::Zoom { level: 2 });
+
+    let actions = rig.typed("clic 1");
+    let (generation, scan) = scan_of(&actions);
+    let actions = rig.scanned(generation, scan, &grid::cells(level1[0].rect, 2));
+    let (level2, _) = shown_labels(&actions).expect("level 2 grid");
+    assert_eq!(level2.len(), 9);
+    assert_eq!(level2[0].target, Target::Point);
+
+    let actions = rig.typed("clic 1");
+    let (x, y) = level2[0].rect.center();
+    assert_eq!(inputs(&actions), [Input::Click { x, y }]);
+}
+
+#[test]
+fn terminals_get_a_notice_instead_of_a_grid() {
+    let mut rig = Rig::new();
+    rig.send(window(
+        "Ptyxis",
+        Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+    ));
+    let (generation, scan) = scan_of(&rig.typed("etiquetas"));
+    let actions = rig.scanned(generation, scan, &[]);
+    let (labels, notice) = shown_labels(&actions).expect("notice shown");
+    assert!(labels.is_empty());
+    assert_eq!(notice, Some(Notice::Terminal));
+    assert_eq!(
+        rejection(&rig.typed("clic 1")),
+        Some(Rejection::UnknownLabel)
+    );
+    // The notice is hidden when the idle timeout expires.
+    assert!(rig.wait(10).contains(&Action::X11(X11Request::HideLabels)));
+}
+
+#[test]
+fn typed_box_activates_listening_and_cancelling_stops_everything() {
+    let mut rig = Rig::new();
+    let opened = rig.send(Event::X11(X11Event::TypedBox { open: true }));
+    assert_eq!(rig.core.state(), State::Listening);
+    assert!(
+        opened
+            .iter()
+            .any(|action| matches!(action, Action::Io(IoRequest::Status(State::Listening))))
+    );
+    let before = rig.generation.current();
+    let closed = rig.send(Event::X11(X11Event::TypedBox { open: false }));
+    assert_eq!(rig.core.state(), State::Idle);
+    assert_ne!(rig.generation.current(), before);
+    assert!(closed.contains(&Action::X11(X11Request::HideLabels)));
+    assert!(closed.contains(&Action::Io(IoRequest::Cancel)));
+    // Opening from Dictating also cancels it first.
+    rig.typed("dictado");
+    assert_eq!(rig.core.state(), State::Dictating);
+    rig.send(Event::X11(X11Event::TypedBox { open: true }));
+    assert_eq!(rig.core.state(), State::Listening);
+}
+
+#[test]
+fn opening_chrome_adds_the_accessibility_flag() {
+    let apps = Config::default().apps;
+    assert!(
+        apps["navegador"]
+            .iter()
+            .any(|arg| arg == dilo::config::CHROME_ACCESSIBILITY_FLAG)
+    );
+    let mut rig = Rig::new();
+    let actions = rig.typed("abre navegador");
+    let argv = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Io(IoRequest::Open { argv, .. }) => Some(argv),
+            _ => None,
+        })
+        .expect("open request");
+    assert!(
+        argv.iter()
+            .any(|arg| arg == dilo::config::CHROME_ACCESSIBILITY_FLAG)
+    );
+    let mut custom: Vec<String> = vec!["/usr/bin/google-chrome".into(), "--new-window".into()];
+    assert!(
+        dilo::config::chrome_argv(&custom)
+            .ends_with(&[dilo::config::CHROME_ACCESSIBILITY_FLAG.to_owned()])
+    );
+    custom.push(dilo::config::CHROME_ACCESSIBILITY_FLAG.into());
+    assert_eq!(dilo::config::chrome_argv(&custom), custom);
+    let firefox: Vec<String> = vec!["firefox".into()];
+    assert_eq!(dilo::config::chrome_argv(&firefox), firefox);
+}
+
+fn parsed_id(actions: &[Action], kind: &str) -> dilo::metrics::CommandId {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Parsed {
+                id,
+                kind: action_kind,
+            } if *action_kind == kind => Some(*id),
+            _ => None,
+        })
+        .expect("parsed command id")
+}
+
+fn cancelled(actions: &[Action], id: dilo::metrics::CommandId) -> bool {
+    actions.iter().any(|action| {
+        matches!(
+            action,
+            Action::Cancelled {
+                id: cancelled_id,
+                reason: Rejection::Stale,
+            } if *cancelled_id == id
+        )
+    })
+}
+
+#[test]
+fn superseded_scans_and_dropped_scans_settle_their_commands() {
+    let mut rig = Rig::new();
+    let first = rig.typed("etiquetas");
+    let first_id = parsed_id(&first, "labels");
+    let second = rig.typed("etiquetas");
+    assert!(cancelled(&second, first_id));
+    let second_id = parsed_id(&second, "labels");
+
+    // A window change drops the waiting scan too.
+    let dropped = rig.send(Event::X11(X11Event::WindowChanged));
+    assert!(cancelled(&dropped, second_id));
+
+    // Cancelling the typed box drops a waiting scan.
+    let third = rig.typed("etiquetas");
+    let third_id = parsed_id(&third, "labels");
+    let closed = rig.send(Event::X11(X11Event::TypedBox { open: false }));
+    assert!(cancelled(&closed, third_id));
+
+    // A later scan answer for a superseded request is ignored, and the latest
+    // one still shows labels.
+    let fourth = rig.typed("etiquetas");
+    let fourth_id = parsed_id(&fourth, "labels");
+    let (generation, scan) = scan_of(&fourth);
+    let fifth = rig.typed("etiquetas");
+    assert!(cancelled(&fifth, fourth_id));
+    let (new_generation, new_scan) = scan_of(&fifth);
+    let labels = [label(1, Target::Point)];
+    assert!(!shows_labels(&rig.scanned(generation, scan, &labels)));
+    assert!(shows_labels(&rig.scanned(
+        new_generation,
+        new_scan,
+        &labels
+    )));
+}
+
+#[test]
+fn timeout_settles_a_pending_scan() {
+    let mut rig = Rig::new();
+    rig.wake();
+    let actions = rig.typed("etiquetas");
+    let id = parsed_id(&actions, "labels");
+    let timeout = rig.wait(10);
+    assert!(cancelled(&timeout, id));
 }
