@@ -708,6 +708,30 @@ fn typed_box_activates_listening_and_cancelling_stops_everything() {
 }
 
 #[test]
+fn open_box_request_activates_listening_like_the_box_hotkey_did() {
+    let mut rig = Rig::new();
+    let actions = rig.send(Event::Io(IoEvent::OpenBox {
+        id: CommandId::next(),
+    }));
+    assert_eq!(rig.core.state(), State::Listening);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::X11(X11Request::OpenBox { .. })))
+    );
+    assert!(actions.contains(&Action::Stt(SttRequest::SetState(State::Listening))));
+    // From Dictating it cancels first.
+    rig.wake();
+    rig.say("dictado");
+    assert_eq!(rig.core.state(), State::Dictating);
+    let actions = rig.send(Event::Io(IoEvent::OpenBox {
+        id: CommandId::next(),
+    }));
+    assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+    assert_eq!(rig.core.state(), State::Listening);
+}
+
+#[test]
 fn opening_chrome_adds_the_accessibility_flag() {
     let apps = Config::default().apps;
     assert!(

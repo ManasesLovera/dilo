@@ -8,6 +8,7 @@
 //! end_silence_ms = 160          # silence that ends a command
 //! primary_language = "es"       # or "en"; wins if nothing else decides
 //! microphone = "Headset"      # default: follow the system input
+//! wake_word = true            # false: only Super+Space activates voice commands
 //!
 //! [apps]
 //! navegador = "google-chrome" # Chrome always gets --force-renderer-accessibility
@@ -121,6 +122,8 @@ pub struct Config {
     pub primary_language: Lang,
     /// `None` follows the system default input.
     pub microphone: Option<String>,
+    /// Whether the wake phrase "hey dilo" can activate listening while idle.
+    pub wake_word: bool,
     pub apps: Apps,
     /// By lowercase window class; see [`Config::keys_for`].
     keys: BTreeMap<String, KeyMap>,
@@ -137,24 +140,48 @@ fn chord(ctrl: bool, shift: bool, key: &str) -> Chord {
     }
 }
 
+/// Finds the built Sideboard binary under `home`, release before debug.
+pub fn detect_sideboard(home: &Path) -> Option<PathBuf> {
+    ["release", "debug"]
+        .into_iter()
+        .map(|profile| {
+            home.join("dev/sideboard/target")
+                .join(profile)
+                .join("sideboard")
+        })
+        .find(|path| path.is_file())
+}
+
+/// The Sideboard program used by the default aliases: the detected binary, or the
+/// configured name when it has not been built there.
+fn default_sideboard() -> String {
+    env::var_os("HOME")
+        .and_then(|home| detect_sideboard(Path::new(&home)))
+        .map_or_else(
+            || "sideboard".to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        )
+}
+
 impl Default for Config {
     fn default() -> Self {
         let chrome: &[&str] = &["google-chrome", "--force-renderer-accessibility"];
+        let sideboard = default_sideboard();
         let apps = [
-            ("chrome", chrome),
-            ("navegador", chrome),
-            ("terminal", &["ptyxis", "--new-window"]),
-            ("editor", &["zed"]),
-            ("zed", &["zed"]),
-            ("spotify", &["spotify"]),
-            ("claude", &["claude-desktop"]),
-            ("sideboard", &["sideboard"]),
-            ("pizarra", &["sideboard"]),
-            ("agentes", &["ptyxis", "--", "herdr"]),
+            ("chrome", chrome.to_vec()),
+            ("navegador", chrome.to_vec()),
+            ("terminal", vec!["ptyxis", "--new-window"]),
+            ("editor", vec!["zed"]),
+            ("zed", vec!["zed"]),
+            ("spotify", vec!["spotify"]),
+            ("claude", vec!["claude-desktop"]),
+            ("sideboard", vec![sideboard.as_str()]),
+            ("pizarra", vec![sideboard.as_str()]),
+            ("agentes", vec!["ptyxis", "--", "herdr"]),
         ]
         .into_iter()
         .map(|(alias, argv)| {
-            let argv = argv.iter().map(|&a| a.to_owned()).collect();
+            let argv = argv.into_iter().map(str::to_owned).collect();
             (alias.to_owned(), argv)
         })
         .collect();
@@ -180,6 +207,7 @@ impl Default for Config {
             end_silence: Duration::from_millis(160),
             primary_language: Lang::Es,
             microphone: None,
+            wake_word: true,
             apps,
             keys,
             default_keys,
@@ -312,6 +340,10 @@ impl Config {
                         config.microphone = Some(device.to_owned());
                     }
                     _ => errors.add(name, "expected a device name"),
+                },
+                "wake_word" => match value.as_bool() {
+                    Some(enabled) => config.wake_word = enabled,
+                    None => errors.add(name, "expected true or false"),
                 },
                 "apps" => config.parse_apps(value, &mut errors),
                 "keys" => config.parse_keys(value, &mut errors),

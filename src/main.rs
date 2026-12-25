@@ -5,7 +5,7 @@ use std::{env, process::ExitCode};
 use dilo::{app, browser, command, config, ipc};
 
 const USAGE: &str =
-    "usage: dilo <run | cmd \"<command>\" | native-host | install-native-host [--dir <dir>]>";
+    "usage: dilo <run | cmd \"<command>\" | box | native-host | install-native-host [--dir <dir>]>";
 
 /// Exit status for wrong usage or an unknown command.
 const BAD_INPUT: u8 = 2;
@@ -33,6 +33,30 @@ fn main() -> ExitCode {
             };
             let path = ipc::command_socket_path(&runtime_dir);
             match ipc::request_command(&path, phrase) {
+                Ok(ipc::Reply::Ok { result }) => {
+                    println!("{result}");
+                    ExitCode::SUCCESS
+                }
+                Ok(ipc::Reply::Error { message }) => {
+                    eprintln!("dilo: {message}");
+                    ExitCode::FAILURE
+                }
+                Err(error) => {
+                    eprintln!("dilo: is dilo run active? {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ["box"] => {
+            let runtime_dir = match ipc::runtime_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    eprintln!("dilo: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let path = ipc::command_socket_path(&runtime_dir);
+            match ipc::request_box(&path) {
                 Ok(ipc::Reply::Ok { result }) => {
                     println!("{result}");
                     ExitCode::SUCCESS

@@ -186,6 +186,10 @@ pub enum X11Request {
         notice: Option<Notice>,
     },
     HideLabels,
+    OpenBox {
+        id: CommandId,
+        generation: u64,
+    },
     Perform {
         id: CommandId,
         generation: u64,
@@ -211,6 +215,8 @@ pub enum IoEvent {
     },
     /// A command from `dilo cmd`.
     Typed { id: CommandId, text: Spoken },
+    /// Open the typed-command box, requested by `dilo box`.
+    OpenBox { id: CommandId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

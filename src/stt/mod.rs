@@ -81,6 +81,15 @@ const LEAD_IN: usize = 15;
 const LONGEST_PHRASE: Duration = Duration::from_secs(15);
 /// Time without audio after which the microphone counts as lost.
 const LOST: Duration = Duration::from_millis(300);
+/// How far after the detected voice onset the wake phrase may start. Anything later
+/// was not the first words after silence.
+const WAKE_START_MARGIN: usize = SAMPLE_RATE as usize / 8;
+/// Voiced audio allowed after a bare wake word; more means the phrase was longer and
+/// the rest went unrecognized.
+const WAKE_TRAILING_MARGIN: usize = SAMPLE_RATE as usize / 10;
+/// Longest gap between "hey" and "dilo" inside the wake phrase. A longer gap is a
+/// separate word stream such as "tengo un hilo".
+const WAKE_WORD_GAP: usize = SAMPLE_RATE as usize * 60 / 1000;
 
 /// Turns microphone audio into recognized commands. It runs on the STT thread.
 pub struct Listener {
@@ -91,6 +100,7 @@ pub struct Listener {
     apps: Apps,
     min_confidence: f32,
     end_silence: Duration,
+    wake_word: bool,
     state: State,
     labels: Vec<u32>,
     stream: u64,
@@ -107,6 +117,10 @@ struct Phrase {
     audio: Vec<i16>,
     speech_end: Instant,
     silence: Duration,
+    /// Sample where the detected voice starts, after the lead-in.
+    voice_start: usize,
+    /// Sample after the last voiced frame.
+    voiced_end: usize,
     /// What it says, once there was enough silence. More voice makes it obsolete.
     heard: Option<Heard>,
 }
@@ -116,8 +130,8 @@ struct Heard {
     wake: bool,
     es: Vec<Word>,
     en: Vec<Word>,
-    /// Where in the audio the command starts for the English model.
-    en_start: usize,
+    /// Sample where the command starts, after the wake words when present.
+    command_start: usize,
     /// The silence that ends the phrase, given these words.
     needed: Duration,
 }
@@ -137,6 +151,7 @@ impl Listener {
             apps: config.apps.clone(),
             min_confidence: config.min_confidence,
             end_silence: config.end_silence,
+            wake_word: config.wake_word,
             state: State::Idle,
             labels: Vec::new(),
             stream: 0,
@@ -185,6 +200,12 @@ impl Listener {
         }
         let voice = self.vad.is_voice(&frame.samples);
         let Some(phrase) = &mut self.phrase else {
+            if self.state == State::Idle && !self.wake_word {
+                // Only the hotkey activates listening; do not run Vosk on idle speech.
+                self.lead_in.clear();
+                self.onset = 0;
+                return Ok(events);
+            }
             if self.lead_in.len() == LEAD_IN {
                 self.lead_in.pop_front();
             }
@@ -192,17 +213,21 @@ impl Listener {
             self.onset = if voice { self.onset + 1 } else { 0 };
             if self.onset >= ONSET {
                 self.onset = 0;
+                let voice_start = self.lead_in.len().saturating_sub(ONSET) * FRAME_SAMPLES;
                 let mut audio = Vec::with_capacity(SAMPLE_RATE as usize * 4);
                 for samples in &self.lead_in {
                     audio.extend_from_slice(samples);
-                    feed(&self.es, &self.en, self.state, samples)?;
+                    feed(&self.es, &self.en, self.state, self.wake_word, samples)?;
                 }
                 self.lead_in.clear();
+                let voiced_end = audio.len();
                 self.phrase = Some(Phrase {
                     generation: self.generation.current(),
                     audio,
                     speech_end: frame.end,
                     silence: Duration::ZERO,
+                    voice_start,
+                    voiced_end,
                     heard: None,
                 });
                 events.push(SttEvent::SpeechStarted);
@@ -214,14 +239,27 @@ impl Listener {
         if voice {
             phrase.speech_end = frame.end;
             phrase.silence = Duration::ZERO;
+            phrase.voiced_end = phrase.audio.len();
         } else {
             phrase.silence += FRAME_TIME;
         }
         if voice && phrase.heard.take().is_some() {
             // It went on after all, so the models need it from the start.
-            feed_all(&self.es, &self.en, self.state, &phrase.audio)?;
+            feed_all(
+                &self.es,
+                &self.en,
+                self.state,
+                self.wake_word,
+                &phrase.audio,
+            )?;
         } else if phrase.heard.is_none() {
-            feed(&self.es, &self.en, self.state, &frame.samples)?;
+            feed(
+                &self.es,
+                &self.en,
+                self.state,
+                self.wake_word,
+                &frame.samples,
+            )?;
         }
 
         let longest = LONGEST_PHRASE.as_secs() as usize * SAMPLE_RATE as usize;
@@ -261,21 +299,55 @@ impl Listener {
     /// Changes what the models listen for. Speech in progress is heard again.
     fn update_grammar(&mut self) -> Result<(), SttError> {
         for decoder in [&self.es, &self.en] {
-            let phrases = vosk::grammar(decoder.lang(), &self.apps, &self.labels, self.state);
+            let phrases = vosk::grammar(
+                decoder.lang(),
+                &self.apps,
+                &self.labels,
+                self.state,
+                self.wake_word,
+            );
             decoder.set_grammar(phrases)?;
         }
         if let Some(phrase) = &mut self.phrase {
             phrase.heard = None;
-            feed_all(&self.es, &self.en, self.state, &phrase.audio)?;
+            feed_all(
+                &self.es,
+                &self.en,
+                self.state,
+                self.wake_word,
+                &phrase.audio,
+            )?;
         }
         Ok(())
+    }
+
+    /// The wake phrase `dilo` or `hey dilo` at the start of `words`, when whole and
+    /// confident. Near-homophones such as "digo" may still false-wake synthetically;
+    /// this is a documented residual risk pending live-voice testing.
+    fn wake_words(&self, words: &[Word]) -> Option<usize> {
+        match words {
+            [hey, dilo, ..] if hey.text == "hey" && dilo.text == WAKE => {
+                let confidence = (hey.confidence + dilo.confidence) * 0.5;
+                (confidence >= self.min_confidence).then_some(2)
+            }
+            [dilo, ..] if dilo.text == WAKE => {
+                (dilo.confidence >= self.min_confidence).then_some(1)
+            }
+            _ => None,
+        }
     }
 
     /// Asks both models what the phrase says. That also makes them ready for the next.
     fn hear(&self, phrase: &Phrase) -> Result<Heard, SttError> {
         let mut silence = phrase.silence;
         while silence < TRAILING_SILENCE {
-            feed(&self.es, &self.en, self.state, &[0; FRAME_SAMPLES])?;
+            feed(
+                &self.es,
+                &self.en,
+                self.state,
+                self.wake_word,
+                &[0; FRAME_SAMPLES],
+            )?;
             silence += FRAME_TIME;
         }
         let (es, en) = (self.es.finish()?, self.en.finish()?);
@@ -283,24 +355,43 @@ impl Listener {
             wake: false,
             es: es.wait()?,
             en: en.wait()?,
-            en_start: 0,
+            command_start: 0,
             needed: Duration::ZERO,
         };
-        if let Some(word) = heard.es.first()
-            && word.text == WAKE
-            && word.confidence >= self.min_confidence
+        if self.wake_word
+            && let Some(wake_len) = self.wake_words(&heard.es)
         {
-            heard.wake = true;
-            heard.en_start = word.end.min(phrase.audio.len());
-            heard.es.remove(0);
-            // The English model does not know the wake word, so it must not hear it.
-            heard.en = match heard.es.is_empty() {
-                true => Vec::new(),
-                false => {
-                    let command = &phrase.audio[heard.en_start..];
-                    self.en.decode(command, false)?.wait()?
-                }
-            };
+            let wake_start = heard.es[0].start;
+            let wake_end = heard.es[wake_len - 1].end.min(phrase.audio.len());
+            let rest = &heard.es[wake_len..];
+            let rest_text = vosk::join(rest);
+            let free_text = rest
+                .first()
+                .is_some_and(|word| word.text == vosk::text_verb(Lang::Es));
+            let rest_ok = rest.is_empty()
+                || ((free_text || rest_text.1 >= self.min_confidence)
+                    && command::parse(&rest_text.0, &self.apps).is_some());
+            // The wake phrase must be the first thing said after silence, its two
+            // words must be close together, and a bare wake phrase must not have
+            // unheard speech after it.
+            let first_ok = wake_start <= phrase.voice_start + WAKE_START_MARGIN;
+            let close =
+                heard.es[wake_len - 1].start <= heard.es[0].end.saturating_add(WAKE_WORD_GAP);
+            let bare_ok = !rest.is_empty() || phrase.voiced_end <= wake_end + WAKE_TRAILING_MARGIN;
+            if first_ok && close && rest_ok && bare_ok {
+                heard.wake = true;
+                heard.command_start = wake_end;
+                heard.es.drain(..wake_len);
+                // The English model does not know the wake word, so it must not hear
+                // it. While idle it only knows [unk], so there is nothing to decode.
+                heard.en = match heard.es.is_empty() || self.state == State::Idle {
+                    true => Vec::new(),
+                    false => {
+                        let command = &phrase.audio[wake_end..];
+                        self.en.decode(command, false)?.wait()?
+                    }
+                };
+            }
         }
         heard.needed = self.silence_needed(&heard);
         Ok(heard)
@@ -309,6 +400,9 @@ impl Listener {
     /// How long to wait for more speech after these words.
     fn silence_needed(&self, heard: &Heard) -> Duration {
         if self.state == State::Idle && !heard.wake {
+            return Duration::ZERO;
+        }
+        if self.state == State::Idle && heard.es.is_empty() && heard.en.is_empty() {
             return Duration::ZERO;
         }
         let (mut whole, mut number, mut text) = (false, false, false);
@@ -344,15 +438,18 @@ impl Listener {
     ) -> Result<(), SttError> {
         let silence_confirmed = Instant::now();
         if heard.wake {
+            // A cancel changes the generation, so a wake word heard before it
+            // must not reactivate listening or run its joined command.
+            if !self.generation.is_current(phrase.generation) {
+                return Ok(());
+            }
             events.push(SttEvent::Wake);
         } else if self.state == State::Idle {
             return Ok(());
         }
         let mut candidates = Vec::new();
-        for (decoder, words, start) in [
-            (&self.es, heard.es, 0),
-            (&self.en, heard.en, heard.en_start),
-        ] {
+        let start = if heard.wake { heard.command_start } else { 0 };
+        for (decoder, words, start) in [(&self.es, heard.es, start), (&self.en, heard.en, start)] {
             let lang = decoder.lang();
             let (mut text, mut confidence) = vosk::join(&words);
             // The grammar cannot hold free text: hear the phrase again without it. The
@@ -391,19 +488,34 @@ impl Listener {
 }
 
 /// Sends audio to the models that need it: while idle, only Spanish has the wake word.
-fn feed(es: &Decoder, en: &Decoder, state: State, samples: &Samples) -> Result<(), SttError> {
-    es.feed(samples)?;
+/// With the wake word off, idle feeds nothing.
+fn feed(
+    es: &Decoder,
+    en: &Decoder,
+    state: State,
+    wake_word: bool,
+    samples: &Samples,
+) -> Result<(), SttError> {
     if state != State::Idle {
+        es.feed(samples)?;
         en.feed(samples)?;
+    } else if wake_word {
+        es.feed(samples)?;
     }
     Ok(())
 }
 
-fn feed_all(es: &Decoder, en: &Decoder, state: State, audio: &[i16]) -> Result<(), SttError> {
+fn feed_all(
+    es: &Decoder,
+    en: &Decoder,
+    state: State,
+    wake_word: bool,
+    audio: &[i16],
+) -> Result<(), SttError> {
     let (frames, _) = audio.as_chunks();
     frames
         .iter()
-        .try_for_each(|samples| feed(es, en, state, samples))
+        .try_for_each(|samples| feed(es, en, state, wake_word, samples))
 }
 
 /// The STT thread: listens until `requests` closes or a model fails. `events` must not

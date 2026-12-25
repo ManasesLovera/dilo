@@ -286,7 +286,7 @@ fn numbers() -> Result<(), Failure> {
     let labels: Vec<u32> = LABELS.collect();
     let decoders = [Lang::Es, Lang::En].map(|lang| {
         let decoder = Decoder::start(lang, &vosk::model_dir(lang).ok_or("no HOME")?)?;
-        let phrases = vosk::grammar(lang, &config.apps, &labels, State::Listening);
+        let phrases = vosk::grammar(lang, &config.apps, &labels, State::Listening, true);
         decoder.set_grammar(phrases)?;
         Ok::<_, Failure>(decoder)
     });
@@ -335,47 +335,52 @@ fn numbers() -> Result<(), Failure> {
 
 fn wake() -> Result<(), Failure> {
     let mut rig = Rig::new(State::Idle)?;
-    for (lang, phrases) in [(Lang::Es, &SPANISH[..]), (Lang::En, &ENGLISH[..])] {
-        for speed in [130, 175] {
-            for pause in [" ", ", "] {
-                let (mut woke, mut correct) = (0, 0);
-                for (phrase, _) in phrases {
-                    // The name of the program is a Spanish word in both languages.
-                    let mut clip = common::synth(&format!("dilo{pause}{phrase}"), Lang::Es, speed)?;
-                    if lang == Lang::En {
-                        clip = common::synth("dilo", Lang::Es, speed)?;
-                        clip.truncate(common::voiced_len(&clip));
-                        if pause == ", " {
-                            clip.resize(clip.len() + SAMPLE_RATE as usize / 10, 0);
-                        }
-                        clip.extend(common::synth(phrase, lang, speed)?);
-                    }
-                    let (_, events) = rig.play(&clip);
-                    let apps = Config::default().apps;
-                    let expected = command::parse(phrase, &apps).ok_or("bad test phrase")?;
-                    for event in events {
-                        match event {
-                            SttEvent::Wake => woke += 1,
-                            SttEvent::Heard { candidates, .. } => {
-                                let chosen = choose(&candidates, Some(lang)).map(|c| c.command);
-                                if chosen.is_some_and(|c| same(&c, &expected)) {
-                                    correct += 1;
-                                } else {
-                                    println!("  {phrase:?}: {}", describe(&candidates));
-                                }
+    for wake in ["hey dilo", "dilo"] {
+        for (lang, phrases) in [(Lang::Es, &SPANISH[..]), (Lang::En, &ENGLISH[..])] {
+            for speed in [130, 175] {
+                for pause in [" ", ", "] {
+                    let (mut woke, mut correct) = (0, 0);
+                    for (phrase, _) in phrases {
+                        // The name of the program is a Spanish word in both languages.
+                        let mut clip =
+                            common::synth(&format!("{wake}{pause}{phrase}"), Lang::Es, speed)?;
+                        if lang == Lang::En {
+                            clip = common::synth(wake, Lang::Es, speed)?;
+                            clip.truncate(common::voiced_len(&clip));
+                            if pause == ", " {
+                                clip.resize(clip.len() + SAMPLE_RATE as usize / 10, 0);
                             }
-                            _ => {}
+                            clip.extend(common::synth(phrase, lang, speed)?);
+                        }
+                        let (_, events) = rig.play(&clip);
+                        let apps = Config::default().apps;
+                        let expected = command::parse(phrase, &apps).ok_or("bad test phrase")?;
+                        for event in events {
+                            match event {
+                                SttEvent::Wake => woke += 1,
+                                SttEvent::Heard { candidates, .. } => {
+                                    let chosen = choose(&candidates, Some(lang)).map(|c| c.command);
+                                    if chosen.is_some_and(|c| same(&c, &expected)) {
+                                        correct += 1;
+                                    } else {
+                                        println!("  {phrase:?}: {}", describe(&candidates));
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
+                    println!(
+                        "{lang:?}, wake {wake:?}, speed {speed}, pause {pause:?}: woke {woke}, correct {correct}, of {}",
+                        phrases.len()
+                    );
                 }
-                println!(
-                    "{lang:?}, speed {speed}, pause {pause:?}: woke {woke}, correct {correct}, of {}",
-                    phrases.len()
-                );
             }
         }
     }
     let unrelated = [
+        "digo",
+        "digo etiquetas",
         "digo que sí",
         "el hilo",
         "hola mundo",

@@ -29,6 +29,9 @@ pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub command: String,
+    /// Open the typed-command box instead of running a command.
+    #[serde(default)]
+    pub open_box: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,12 +81,33 @@ pub fn bind_command_socket(runtime_dir: &Path) -> io::Result<UnixListener> {
 
 /// Sends one command to the running instance and reads its reply.
 pub fn request_command(path: &Path, command: &str) -> io::Result<Reply> {
-    let mut stream = UnixStream::connect(path)?;
+    let stream = UnixStream::connect(path)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-    let request = Request {
-        command: command.to_owned(),
-    };
+    send_request(
+        stream,
+        Request {
+            command: command.to_owned(),
+            open_box: false,
+        },
+    )
+}
+
+/// Asks the running instance to open the typed-command box.
+pub fn request_box(path: &Path) -> io::Result<Reply> {
+    let stream = UnixStream::connect(path)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+    send_request(
+        stream,
+        Request {
+            command: String::new(),
+            open_box: true,
+        },
+    )
+}
+
+fn send_request(mut stream: UnixStream, request: Request) -> io::Result<Reply> {
     let mut line = serde_json::to_vec(&request)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     line.push(b'\n');

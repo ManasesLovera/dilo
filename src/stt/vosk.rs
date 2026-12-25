@@ -23,6 +23,10 @@ use crate::{
 
 /// The wake word. It is not in the English model's vocabulary.
 pub const WAKE: &str = "dilo";
+/// The two-word wake phrase accepted while idle alongside bare `dilo`.
+pub const HEY_WAKE: &str = "hey dilo";
+/// Wake phrases accepted while idle: `dilo` and `hey dilo`.
+pub const WAKE_FORMS: [&str; 2] = [HEY_WAKE, WAKE];
 
 /// Stands for any speech outside the grammar.
 const UNKNOWN: &str = "[unk]";
@@ -69,9 +73,16 @@ const ENGLISH: &[&str] = &[
 
 /// The phrases one model listens for. `labels` are the numbers on screen.
 ///
-/// Every command also appears joined to the wake word, because "dilo" as a separate
-/// phrase was lost in continuous speech.
-pub fn grammar(lang: Lang, apps: &Apps, labels: &[u32], state: State) -> Vec<String> {
+/// Every command also appears joined to each wake form, because "dilo" and "hey dilo" as
+/// separate phrases were lost in continuous speech. With `wake_word` off, idle hears
+/// nothing.
+pub fn grammar(
+    lang: Lang,
+    apps: &Apps,
+    labels: &[u32],
+    state: State,
+    wake_word: bool,
+) -> Vec<String> {
     let (fixed, click, open) = match lang {
         Lang::Es => (SPANISH, "clic", "abre"),
         Lang::En => (ENGLISH, "click", "open"),
@@ -88,9 +99,11 @@ pub fn grammar(lang: Lang, apps: &Apps, labels: &[u32], state: State) -> Vec<Str
         let forms = number_words(label, lang);
         commands.extend(forms.into_iter().map(|words| format!("{click} {words}")));
     }
-    if lang == Lang::Es {
-        phrases.push(WAKE.to_owned());
-        phrases.extend(commands.iter().map(|command| format!("{WAKE} {command}")));
+    if lang == Lang::Es && wake_word {
+        for wake in WAKE_FORMS {
+            phrases.push(wake.to_owned());
+            phrases.extend(commands.iter().map(|command| format!("{wake} {command}")));
+        }
     }
     // While idle only the wake word matters. The English model is used after it.
     if lang == Lang::En || state == State::Listening {
@@ -227,6 +240,8 @@ pub struct Word {
     pub text: String,
     /// From 0 to 1.
     pub confidence: f32,
+    /// Sample where the word starts, from the start of the phrase.
+    pub start: usize,
     /// Sample where the word ends, from the start of the phrase.
     pub end: usize,
 }
@@ -489,6 +504,7 @@ fn words(result: vosk::CompleteResult) -> Vec<Word> {
         .map(|word| Word {
             text: word.word.to_owned(),
             confidence: word.conf,
+            start: (word.start.max(0.0) * SAMPLE_RATE as f32) as usize,
             end: (word.end.max(0.0) * SAMPLE_RATE as f32) as usize,
         })
         .collect()
@@ -506,18 +522,24 @@ mod tests {
     fn the_grammars_have_every_command_and_nothing_else() {
         let apps = Config::default().apps;
         let labels: Vec<u32> = (0..=999).collect();
-        let es = grammar(Lang::Es, &apps, &labels, State::Listening);
-        let en = grammar(Lang::En, &apps, &labels, State::Listening);
+        let es = grammar(Lang::Es, &apps, &labels, State::Listening, true);
+        let en = grammar(Lang::En, &apps, &labels, State::Listening, true);
         for (phrase, _) in FIXED {
             assert!(es.iter().chain(&en).any(|p| p == phrase), "{phrase}");
         }
         for alias in apps.keys() {
             assert!(es.contains(&format!("abre {alias}")), "{alias}");
             assert!(en.contains(&format!("open {alias}")), "{alias}");
+            for wake in WAKE_FORMS {
+                assert!(es.contains(&format!("{wake} abre {alias}")), "{alias}");
+            }
         }
         for phrase in es.iter().chain(&en) {
-            let command = phrase.strip_prefix("dilo ").unwrap_or(phrase);
-            if command != UNKNOWN && command != WAKE {
+            let command = WAKE_FORMS
+                .iter()
+                .find_map(|wake| phrase.strip_prefix(&format!("{wake} ")))
+                .unwrap_or(phrase);
+            if command != UNKNOWN && !WAKE_FORMS.contains(&phrase.as_str()) {
                 assert!(command::parse(command, &apps).is_some(), "{phrase}");
             }
         }
@@ -544,20 +566,63 @@ mod tests {
     #[test]
     fn the_grammar_follows_the_state_and_the_labels() {
         let apps = Config::default().apps;
-        let has = |lang, labels: &[u32], state, phrase: &str| {
-            grammar(lang, &apps, labels, state)
+        let has = |lang, labels: &[u32], state, wake_word: bool, phrase: &str| {
+            grammar(lang, &apps, labels, state, wake_word)
                 .iter()
                 .any(|p| fold(p) == phrase)
         };
-        assert!(has(Lang::Es, &[7], State::Listening, "clic siete"));
-        assert!(has(Lang::Es, &[7], State::Listening, "dilo clic siete"));
-        assert!(!has(Lang::Es, &[7], State::Listening, "clic ocho"));
-        // Idle hears commands only after the wake word.
-        assert!(!has(Lang::Es, &[7], State::Idle, "clic siete"));
-        assert!(has(Lang::Es, &[7], State::Idle, "dilo clic siete"));
+        assert!(has(Lang::Es, &[7], State::Listening, true, "clic siete"));
+        assert!(has(
+            Lang::Es,
+            &[7],
+            State::Listening,
+            true,
+            "hey dilo clic siete"
+        ));
+        assert!(has(
+            Lang::Es,
+            &[7],
+            State::Listening,
+            true,
+            "dilo clic siete"
+        ));
+        assert!(!has(Lang::Es, &[7], State::Listening, true, "clic ocho"));
+        // Idle hears commands only after a wake phrase.
+        assert!(!has(Lang::Es, &[7], State::Idle, true, "clic siete"));
+        assert!(has(Lang::Es, &[7], State::Idle, true, "dilo clic siete"));
+        assert!(has(Lang::Es, &[7], State::Idle, true, "dilo"));
+        assert!(has(
+            Lang::Es,
+            &[7],
+            State::Idle,
+            true,
+            "hey dilo clic siete"
+        ));
+        assert!(has(Lang::Es, &[7], State::Idle, true, "hey dilo"));
+        // With the wake word off, idle hears nothing and commands still work
+        // after the hotkey.
+        assert_eq!(
+            grammar(Lang::Es, &apps, &[7], State::Idle, false),
+            [UNKNOWN]
+        );
+        assert!(!has(
+            Lang::Es,
+            &[7],
+            State::Listening,
+            false,
+            "dilo clic siete"
+        ));
+        assert!(!has(
+            Lang::Es,
+            &[7],
+            State::Listening,
+            false,
+            "hey dilo clic siete"
+        ));
+        assert!(has(Lang::Es, &[7], State::Listening, false, "clic siete"));
         for (lang, stop) in [(Lang::Es, "para"), (Lang::En, "stop")] {
             assert_eq!(
-                grammar(lang, &apps, &[7], State::Dictating),
+                grammar(lang, &apps, &[7], State::Dictating, true),
                 [UNKNOWN, stop]
             );
         }

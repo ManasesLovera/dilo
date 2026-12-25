@@ -139,6 +139,59 @@ fn the_reader_wakes_up_when_a_frame_arrives() {
     assert!(waited < Duration::from_secs(10), "{waited:?}");
 }
 
+fn wav_bytes(samples: &[i16], channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+    let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut out = Vec::new();
+    out.extend(b"RIFF");
+    out.extend((36 + data.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(channels.to_le_bytes());
+    out.extend(rate.to_le_bytes());
+    out.extend((rate * u32::from(channels) * u32::from(bits) / 8).to_le_bytes());
+    out.extend((channels * bits / 8).to_le_bytes());
+    out.extend(bits.to_le_bytes());
+    out.extend(b"data");
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(data);
+    out
+}
+
+#[test]
+fn a_wav_file_can_be_read_for_the_fake_source() {
+    let dir = std::env::temp_dir().join(format!("dilo-wav-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = dir.join("good.wav");
+    let samples = [0i16, 1, -1, 32767, -32768];
+    std::fs::write(&good, wav_bytes(&samples, 1, 16000, 16)).unwrap();
+    assert_eq!(dilo::audio::read_wav(&good), Ok(samples.to_vec()));
+    let stereo = dir.join("stereo.wav");
+    std::fs::write(&stereo, wav_bytes(&samples, 2, 16000, 16)).unwrap();
+    assert!(dilo::audio::read_wav(&stereo).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_fake_source_waits_for_start_and_replays_at_microphone_speed() {
+    let start = Arc::new(AtomicBool::new(false));
+    let samples: Vec<i16> = (0..FRAME_SAMPLES as i16 * 3).collect();
+    let (_capture, mut reader) =
+        dilo::audio::Capture::start_fake(samples.clone(), start.clone()).unwrap();
+    // Nothing is replayed until the listener is ready.
+    assert!(reader.recv(Duration::from_millis(80)).is_none());
+    let began = Instant::now();
+    start.store(true, Ordering::Release);
+    let mut heard = Vec::new();
+    while heard.len() < samples.len() {
+        let frame = reader.recv(Duration::from_secs(2)).expect("frame");
+        heard.extend_from_slice(&frame.samples);
+    }
+    assert_eq!(heard, samples);
+    assert!(began.elapsed() >= FRAME_TIME * 2, "replayed too fast");
+}
+
 #[test]
 fn capture_survives_a_device_that_disappears_and_returns() {
     let fake = Fake::default();
