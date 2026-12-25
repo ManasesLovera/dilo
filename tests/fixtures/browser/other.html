@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en" data-page="other-page">
+<head>
+  <meta charset="utf-8">
+  <title>Dilo test page two</title>
+  <style>
+    body { margin: 0; font: 14px sans-serif; }
+    [data-id] { position: absolute; left: 10px; display: block; }
+  </style>
+</head>
+<body>
+  <a data-id="back" href="/" style="top:10px">back</a>
+  <button data-id="other-btn" style="top:60px">other</button>
+  <div style="height:3000px"></div>
+  <script>
+    // Scroll on its own a moment after loading, so the test can show labels first.
+    setTimeout(() => window.scrollBy(0, 200), 1500);
+  </script>
+  <script src="/fixture.js"></script>
+</body>
+</html>

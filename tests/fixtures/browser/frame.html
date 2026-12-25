@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en" data-page="frame">
+<head>
+  <meta charset="utf-8">
+  <title>Dilo test frame</title>
+  <style>
+    body { margin: 0; font: 14px sans-serif; }
+    [data-id] { position: absolute; left: 10px; }
+  </style>
+</head>
+<body>
+  <button data-id="f-btn">frame button</button>
+  <a data-id="f-link" href="#">frame link</a>
+  <input data-id="f-in" type="text">
+  <button data-id="f-hidden" data-hidden="1" style="display:none;left:200px;top:10px">x</button>
+  <button data-id="f-off" data-hidden="1" style="left:-500px;top:10px">x</button>
+  <script>
+    document.documentElement.dataset.page = new URLSearchParams(location.search).get("name");
+  </script>
+  <script src="/fixture.js"></script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Dilo",
+  "version": "0.1.0",
+  "description": "Numbered labels for Dilo voice commands. Sends no page text or URLs.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0YpfCQcMXo0gzfsbfLEr/wO6kPp4UAJI834yOBioOFnqqG6L1RzZD8MzFMDb2Pd48ShCU+74iPpyNVBf/oUENWWtXEJymz7+uQB8QyT0Gd7IH23TvOzKOiPykhDDxnHTRrxQbfV/VGbJeqi4s5/W078d6990fCyHBkFq7+2BfvQHnYkdmcfCWe9euqQevsFljJBBPBHxFs5eGoVK3XzrVbPAJoKqCgNOvu2DFV4TcDg23V1rR8lBDDOCjv1SVb49N5+BWtoQZtYmhCZiZHs1f1RI8WRrnDHgNYUO9ZvUKmuqJFl9nXBJbdfkyya9rLO5UP45vjhkNX5oB9Xi3etCnwIDAQAB",
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "match_about_blank": true,
+      "all_frames": true,
+      "run_at": "document_idle",
+      "js": [
+        "content.js"
+      ]
+    }
+  ]
+}

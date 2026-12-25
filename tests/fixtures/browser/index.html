@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" data-page="main">
+<head>
+  <meta charset="utf-8">
+  <title>Dilo test page</title>
+  <style>
+    body { margin: 0; font: 14px sans-serif; }
+    #stage { position: relative; width: 1500px; height: 900px; }
+    #stage > * { position: absolute; }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <!-- Visible: 11 plain, 3 in an open shadow root. -->
+    <a data-id="link-nav" href="/other.html" style="left:10px;top:10px">other page</a>
+    <button data-id="btn-plain" style="left:10px;top:60px">plain</button>
+    <button data-id="btn-pointer" style="left:10px;top:110px">pointer</button>
+    <input data-id="in-text" type="text" style="left:10px;top:160px">
+    <select data-id="sel" style="left:10px;top:210px"><option>one</option></select>
+    <textarea data-id="ta" style="left:10px;top:260px"></textarea>
+    <input data-id="in-check" type="checkbox" style="left:10px;top:320px">
+    <div data-id="div-role" role="button" tabindex="0" style="left:10px;top:360px;width:80px;height:24px">role</div>
+    <input data-id="in-submit" type="submit" style="left:10px;top:420px">
+    <details style="left:10px;top:470px"><summary data-id="sum">details</summary><p>body</p></details>
+    <button data-id="o-partial" style="left:-60px;top:540px;width:100px">partial</button>
+    <div id="shadow-host" style="left:1020px;top:10px"></div>
+
+    <!-- Hidden: 8, plus a closed shadow root. -->
+    <button data-id="h-display" data-hidden="1" style="display:none;left:300px;top:10px">x</button>
+    <button data-id="h-visibility" data-hidden="1" style="visibility:hidden;left:300px;top:60px">x</button>
+    <button data-id="h-opacity" data-hidden="1" style="opacity:0;left:300px;top:110px">x</button>
+    <div style="opacity:0;left:300px;top:160px"><button data-id="h-parent-opacity" data-hidden="1">x</button></div>
+    <button data-id="h-zero" data-hidden="1" style="width:0;height:0;padding:0;border:0;font-size:0;overflow:hidden;left:300px;top:210px">x</button>
+    <button data-id="h-attribute" data-hidden="1" hidden style="left:300px;top:260px">x</button>
+    <button data-id="h-disabled" data-hidden="1" disabled style="left:300px;top:310px">x</button>
+    <button data-id="h-covered" data-hidden="1" style="left:300px;top:360px">x</button>
+    <div style="left:290px;top:350px;width:140px;height:50px;background:#ccc;z-index:5"></div>
+    <div id="closed-host" style="left:900px;top:560px"></div>
+
+    <!-- Offscreen: 3. -->
+    <button data-id="o-left" data-hidden="1" style="left:-500px;top:10px">x</button>
+    <button data-id="o-top" data-hidden="1" style="left:400px;top:-500px">x</button>
+    <button data-id="o-far" data-hidden="1" style="left:400px;top:5000px">x</button>
+
+    <!-- Frames: same origin, another origin, hidden, offscreen. -->
+    <iframe title="same" style="left:600px;top:10px;width:400px;height:250px;border:0" src="/frame.html?name=same"></iframe>
+    <iframe id="other-frame" title="other" style="left:600px;top:270px;width:400px;height:250px;border:0"></iframe>
+    <iframe title="hidden" style="display:none" src="/frame.html?name=hidden"></iframe>
+    <iframe title="offscreen" style="left:-1000px;top:10px;width:400px;height:250px;border:0" src="/frame.html?name=offscreen"></iframe>
+  </div>
+  <script>
+    window.fixtureExtra = (listen) => {
+      const root = document.getElementById("shadow-host").attachShadow({ mode: "open" });
+      root.innerHTML =
+        '<style>:host { position: absolute; } button, a, input { display: block; margin-bottom: 8px; }</style>' +
+        '<button data-id="sh-btn">shadow button</button>' +
+        '<a data-id="sh-link" href="#">shadow link</a>' +
+        '<input data-id="sh-in" type="text">';
+      listen(root);
+      const closed = document.getElementById("closed-host").attachShadow({ mode: "closed" });
+      closed.innerHTML = '<button data-id="sh-closed" data-hidden="1">closed</button>';
+      return [...root.querySelectorAll("[data-id]")];
+    };
+    // The cross-origin frame uses the same server under another host name.
+    document.getElementById("other-frame").src =
+      `http://localhost:${location.port}/frame.html?name=other`;
+  </script>
+  <script src="/fixture.js"></script>
+</body>
+</html>
