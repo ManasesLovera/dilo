@@ -11,7 +11,7 @@ use std::{
 };
 
 /// Identifies one utterance or typed command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CommandId(u64);
 
 impl CommandId {

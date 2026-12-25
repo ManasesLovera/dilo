@@ -213,6 +213,34 @@ impl X11 {
         })
     }
 
+    /// The `_NET_WM_PID` of a window, if the application set it.
+    pub fn window_pid(&self, id: Window) -> Result<Option<u32>> {
+        let atom = self.atom(b"_NET_WM_PID")?;
+        if atom == 0 {
+            return Ok(None);
+        }
+        let reply = self
+            .conn
+            .get_property(false, id, atom, AtomEnum::CARDINAL, 0, 1)?
+            .reply()?;
+        Ok(if reply.format == 32 {
+            reply.value32().and_then(|mut values| values.next())
+        } else {
+            None
+        })
+    }
+
+    /// Root-window rectangle, used when there is no active window.
+    pub fn root_geometry(&self) -> Result<Rect> {
+        let geometry = self.conn.get_geometry(self.root)?.reply()?;
+        Ok(Rect {
+            x: 0,
+            y: 0,
+            width: geometry.width as u32,
+            height: geometry.height as u32,
+        })
+    }
+
     pub fn monitors(&self) -> Result<Vec<Monitor>> {
         let mut out = Vec::new();
         if self.has_randr

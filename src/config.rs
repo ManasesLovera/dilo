@@ -10,7 +10,7 @@
 //! microphone = "Headset"      # default: follow the system input
 //!
 //! [apps]
-//! navegador = "google-chrome" # a program, or [program, argument, ...]
+//! navegador = "google-chrome" # Chrome always gets --force-renderer-accessibility
 //!
 //! [keys."org.gnome.Ptyxis"]   # window class, or "default"
 //! delete_word = "ctrl+w"
@@ -139,9 +139,10 @@ fn chord(ctrl: bool, shift: bool, key: &str) -> Chord {
 
 impl Default for Config {
     fn default() -> Self {
+        let chrome: &[&str] = &["google-chrome", "--force-renderer-accessibility"];
         let apps = [
-            ("chrome", &["google-chrome"][..]),
-            ("navegador", &["google-chrome"]),
+            ("chrome", chrome),
+            ("navegador", chrome),
             ("terminal", &["ptyxis", "--new-window"]),
             ("editor", &["zed"]),
             ("zed", &["zed"]),
@@ -184,6 +185,42 @@ impl Default for Config {
             default_keys,
         }
     }
+}
+
+/// Chrome only exposes clickable elements to AT-SPI with this flag.
+pub const CHROME_ACCESSIBILITY_FLAG: &str = "--force-renderer-accessibility";
+
+/// Whether `program` is a Chrome binary that Dilo launches.
+pub fn is_chrome_program(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            matches!(
+                name,
+                "google-chrome"
+                    | "google-chrome-stable"
+                    | "google-chrome-beta"
+                    | "google-chrome-unstable"
+                    | "chromium"
+                    | "chromium-browser"
+                    | "chrome"
+            )
+        })
+}
+
+/// Adds the accessibility flag whenever Dilo launches Chrome, unless it is
+/// already present. This also covers a user alias such as `navegador = "google-chrome"`.
+pub fn chrome_argv(argv: &[String]) -> Vec<String> {
+    let mut argv = argv.to_vec();
+    if argv
+        .first()
+        .is_some_and(|program| is_chrome_program(program))
+        && !argv.iter().any(|arg| arg == CHROME_ACCESSIBILITY_FLAG)
+    {
+        argv.push(CHROME_ACCESSIBILITY_FLAG.to_owned());
+    }
+    argv
 }
 
 /// A setting that could not be used.

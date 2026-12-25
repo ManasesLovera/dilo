@@ -70,11 +70,29 @@ pub struct ScanResult {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Dirty {
+    #[default]
+    Clean,
+    /// Only element bounds changed; refresh their extents from the cached ids.
+    Bounds,
+    /// Structure, visibility or the event stream changed; do a full scan.
+    Full,
+}
+
 struct WindowCache {
     window: ActiveWindow,
     application: ObjectRefOwned,
     elements: Vec<Element>,
-    dirty: bool,
+    dirty: Dirty,
+}
+
+impl WindowCache {
+    fn mark_dirty(&mut self, level: Dirty) {
+        if level == Dirty::Full || self.dirty == Dirty::Clean {
+            self.dirty = level;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -100,7 +118,7 @@ impl SharedState {
         let Ok(event) = event else {
             self.stream_errors = self.stream_errors.saturating_add(1);
             if let Some(cache) = &mut self.cache {
-                cache.dirty = true;
+                cache.mark_dirty(Dirty::Full);
             }
             return;
         };
@@ -119,15 +137,40 @@ impl SharedState {
         match event {
             // Includes move, resize, deactivate, close and destroy. Cache/object
             // events cover added controls, state changes and scrolling bounds.
-            Event::Window(_) | Event::Focus(_) => self.cache = None,
-            _ => cache.dirty = true,
+            Event::Window(_) => self.cache = None,
+            // Focus moving between widgets (or to/from a window) does not change
+            // which controls are visible, enabled or where they are. A different
+            // active window is handled by `scan` comparing `ActiveWindow`.
+            Event::Focus(_) => {}
+            // A bounds change only moves existing elements; their ids and states are
+            // still valid, so `scan` refreshes just their extents.
+            Event::Object(atspi::events::ObjectEvents::BoundsChanged(_)) => {
+                cache.mark_dirty(Dirty::Bounds);
+            }
+            // Pressed/focused/checked changes do not affect labels; only the states
+            // used for filtering and window selection do.
+            Event::Object(atspi::events::ObjectEvents::StateChanged(state)) => {
+                if matches!(
+                    state.state,
+                    State::Visible
+                        | State::Showing
+                        | State::Enabled
+                        | State::Sensitive
+                        | State::Editable
+                        | State::Focusable
+                        | State::Active
+                ) {
+                    cache.mark_dirty(Dirty::Full);
+                }
+            }
+            _ => cache.mark_dirty(Dirty::Full),
         }
     }
 
     fn stream_closed(&mut self) {
         self.stream_errors = self.stream_errors.saturating_add(1);
         if let Some(cache) = &mut self.cache {
-            cache.dirty = true;
+            cache.mark_dirty(Dirty::Full);
         }
     }
 }
@@ -192,7 +235,7 @@ impl AtspiScanner {
     pub async fn scan(&mut self, window: ActiveWindow) -> ScanResult {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + SCAN_TIMEOUT;
-        {
+        let refresh = {
             let mut shared = lock(&self.shared);
             if shared
                 .cache
@@ -201,15 +244,27 @@ impl AtspiScanner {
             {
                 shared.cache = None;
             }
-            if let Some(cache) = shared.cache.as_ref().filter(|cache| !cache.dirty) {
-                return ScanResult {
-                    labels: make_labels(window.geometry, cache.elements.clone()),
-                    source: ScanSource::Warm,
-                    timed_out: false,
-                    elapsed: started.elapsed(),
-                    error: None,
-                };
+            match shared.cache.as_ref() {
+                Some(cache) if cache.dirty == Dirty::Clean => {
+                    return ScanResult {
+                        labels: make_labels(window.geometry, cache.elements.clone()),
+                        source: ScanSource::Warm,
+                        timed_out: false,
+                        elapsed: started.elapsed(),
+                        error: None,
+                    };
+                }
+                Some(cache) if cache.dirty == Dirty::Bounds && !cache.elements.is_empty() => {
+                    let revision = shared.revision(&cache.application);
+                    Some((cache.elements.clone(), cache.application.clone(), revision))
+                }
+                _ => None,
             }
+        };
+        if let Some(refresh) = refresh {
+            return self
+                .refresh_bounds(window, refresh, deadline, started)
+                .await;
         }
 
         let (cache, timed_out, revision) = match self.cold_scan(&window, deadline).await {
@@ -237,13 +292,74 @@ impl AtspiScanner {
         let labels = make_labels(window.geometry, cache.elements.clone());
         let changed = lock(&self.shared).revision(&cache.application) != revision;
         lock(&self.shared).cache = Some(WindowCache {
-            dirty: timed_out || changed,
+            dirty: if timed_out || changed {
+                Dirty::Full
+            } else {
+                Dirty::Clean
+            },
             ..cache
         });
         ScanResult {
             labels,
             source: ScanSource::Cold,
             timed_out,
+            elapsed: started.elapsed(),
+            error: None,
+        }
+    }
+
+    async fn refresh_bounds(
+        &self,
+        window: ActiveWindow,
+        (elements, application, revision): (Vec<Element>, ObjectRefOwned, Revision),
+        deadline: tokio::time::Instant,
+        started: Instant,
+    ) -> ScanResult {
+        let connection = self.connection.connection().clone();
+        let mut queries = elements
+            .into_iter()
+            .map(|element| {
+                let connection = connection.clone();
+                async move { refresh_element_bounds(&connection, element).await }
+            })
+            .collect::<FuturesUnordered<_>>();
+        let mut refreshed = Vec::new();
+        loop {
+            if queries.is_empty() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    return ScanResult {
+                        labels: Vec::new(),
+                        source: ScanSource::Warm,
+                        timed_out: true,
+                        elapsed: started.elapsed(),
+                        error: None,
+                    };
+                }
+                result = queries.next() => {
+                    if let Some(Ok(element)) = result {
+                        refreshed.push(element);
+                    }
+                }
+            }
+        }
+        let labels = make_labels(window.geometry, refreshed.clone());
+        let mut shared = lock(&self.shared);
+        let changed = shared.revision(&application) != revision;
+        if let Some(cache) = shared.cache.as_mut()
+            && cache.application == application
+            && cache.window == window
+        {
+            cache.elements = refreshed;
+            cache.dirty = if changed { Dirty::Full } else { Dirty::Clean };
+        }
+        ScanResult {
+            labels,
+            source: ScanSource::Warm,
+            timed_out: false,
             elapsed: started.elapsed(),
             error: None,
         }
@@ -279,7 +395,7 @@ impl AtspiScanner {
                     window: window.clone(),
                     application,
                     elements,
-                    dirty: false,
+                    dirty: Dirty::Clean,
                 };
                 return Ok((cache, false, revision));
             }
@@ -290,7 +406,7 @@ impl AtspiScanner {
                         window: window.clone(),
                         application,
                         elements,
-                        dirty: true,
+                        dirty: Dirty::Full,
                     };
                     return Ok((cache, true, revision));
                 }
@@ -641,6 +757,25 @@ async fn query_element(
             height: u32::try_from(height).unwrap_or(0),
         },
     })
+}
+
+async fn refresh_element_bounds(
+    connection: &zbus::Connection,
+    mut element: Element,
+) -> Result<Element, AtspiError> {
+    let component = ComponentProxy::builder(connection)
+        .destination(element.id.name().ok_or(AtspiError::MissingName)?.clone())?
+        .path(element.id.path().clone())?
+        .build()
+        .await?;
+    let (x, y, width, height) = component.get_extents(CoordType::Window).await?;
+    element.rect = Rect {
+        x,
+        y,
+        width: u32::try_from(width).unwrap_or(0),
+        height: u32::try_from(height).unwrap_or(0),
+    };
+    Ok(element)
 }
 
 fn legacy_item(item: LegacyCacheItem) -> CacheItem {
