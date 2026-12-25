@@ -1,13 +1,13 @@
 use std::time::{Duration, Instant};
 
 use dilo::{
-    command::{Lang, Recognition, Tab},
+    command::{Key, Lang, Recognition, Tab},
     config::Config,
     core::{Core, Generation, State},
     labels::{Label, Rect, Target, grid},
     messages::{
-        Action, ActiveWindowInfo, Audio, Event, Input, IoEvent, IoRequest, Notice, Rejection,
-        SpeechTimes, Spoken, SttEvent, SttRequest, X11Event, X11Request,
+        Action, ActiveWindowInfo, Audio, Event, Input, IoEvent, IoRequest, Notice, Outcome,
+        Rejection, SpeechTimes, Spoken, SttEvent, SttRequest, X11Event, X11Request,
     },
     metrics::CommandId,
 };
@@ -832,4 +832,119 @@ fn timeout_settles_a_pending_scan() {
     let id = parsed_id(&actions, "labels");
     let timeout = rig.wait(10);
     assert!(cancelled(&timeout, id));
+}
+
+#[test]
+fn keys_delete_and_tabs_work_in_both_languages() {
+    let mut rig = Rig::new();
+    let table = [
+        ("enter", Input::Press(Key::Enter)),
+        ("tab", Input::Press(Key::Tab)),
+        ("escape", Input::Press(Key::Escape)),
+        ("flecha arriba", Input::Press(Key::ArrowUp)),
+        ("arrow up", Input::Press(Key::ArrowUp)),
+        ("flecha abajo", Input::Press(Key::ArrowDown)),
+        ("arrow down", Input::Press(Key::ArrowDown)),
+        ("control c", Input::Press(Key::CtrlC)),
+        ("borra", Input::DeleteWord),
+        ("delete", Input::DeleteWord),
+        ("siguiente pestaña", Input::Tab(Tab::Next)),
+        ("next tab", Input::Tab(Tab::Next)),
+        ("pestaña anterior", Input::Tab(Tab::Previous)),
+        ("previous tab", Input::Tab(Tab::Previous)),
+        ("cierra pestaña", Input::Tab(Tab::Close)),
+        ("close tab", Input::Tab(Tab::Close)),
+    ];
+    for (phrase, expected) in table {
+        let actions = rig.typed(phrase);
+        assert_eq!(inputs(&actions), [expected], "{phrase:?}");
+    }
+}
+
+#[test]
+fn voice_free_text_keeps_the_text_without_the_command_word() {
+    let mut rig = Rig::new();
+    rig.wake();
+    let spanish = rig.say("escribe hola mundo");
+    assert_eq!(inputs(&spanish), [Input::Type(Spoken("hola mundo".into()))]);
+    let english = rig.say("type hello world");
+    assert_eq!(
+        inputs(&english),
+        [Input::Type(Spoken("hello world".into()))]
+    );
+}
+
+#[test]
+fn herdr_requests_forward_and_uncertainty_shows_a_notice() {
+    let mut rig = Rig::new();
+    let id = CommandId::next();
+    let generation = rig.generation.current();
+    let actions = rig.send(Event::X11(X11Event::UseHerdr {
+        id,
+        generation,
+        tab: Tab::Close,
+    }));
+    assert!(matches!(
+        actions[..],
+        [Action::Io(IoRequest::HerdrTab {
+            id: got,
+            generation: got_generation,
+            tab: Tab::Close,
+        })] if got == id && got_generation == generation
+    ));
+
+    let actions = rig.send(Event::X11(X11Event::Notice {
+        id: CommandId::next(),
+        generation,
+        notice: Notice::HerdrUncertain,
+    }));
+    let (labels, notice) = shown_labels(&actions).expect("uncertain notice shown");
+    assert!(labels.is_empty());
+    assert_eq!(notice, Some(Notice::HerdrUncertain));
+    assert!(!inputs(&actions).contains(&Input::Tab(Tab::Close)));
+}
+
+#[test]
+fn herdr_results_settle_or_show_a_notice_and_stale_results_are_ignored() {
+    let mut rig = Rig::new();
+    let id = CommandId::next();
+    let generation = rig.generation.current();
+    let done = rig.send(Event::Io(IoEvent::HerdrDone {
+        id,
+        generation,
+        ok: true,
+    }));
+    assert!(matches!(
+        done[..],
+        [Action::Finished {
+            id: got,
+            outcome: Outcome::Executed("tab"),
+        }] if got == id
+    ));
+    let failed = rig.send(Event::Io(IoEvent::HerdrDone {
+        id: CommandId::next(),
+        generation,
+        ok: false,
+    }));
+    let (labels, notice) = shown_labels(&failed).expect("failed notice shown");
+    assert!(labels.is_empty());
+    assert_eq!(notice, Some(Notice::HerdrFailed));
+
+    assert!(
+        rig.send(Event::Io(IoEvent::HerdrDone {
+            id,
+            generation: generation + 1,
+            ok: true,
+        }))
+        .is_empty()
+    );
+    assert!(
+        rig.send(Event::X11(X11Event::Notice {
+            id,
+            generation: generation + 1,
+            notice: Notice::HerdrFailed,
+        }))
+        .iter()
+        .all(|action| !matches!(action, Action::X11(X11Request::ShowLabels { .. })))
+    );
 }

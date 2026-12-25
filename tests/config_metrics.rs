@@ -43,13 +43,18 @@ fn settings_override_defaults() {
     assert_eq!(config.apps["editor"], ["zed"]);
 
     let chord = |text: &str| text.parse::<Chord>().unwrap();
-    // A new class starts from the user's default map.
+    // A terminal class starts from the terminal defaults, even without its own entry.
     assert_eq!(config.keys_for("Kitty").delete_word, chord("alt+BackSpace"));
-    assert_eq!(config.keys_for("kitty").close_tab, chord("ctrl+F4"));
+    assert_eq!(config.keys_for("kitty").close_tab, chord("ctrl+shift+w"));
+    assert_eq!(config.keys_for("xterm").delete_word, chord("ctrl+w"));
+    assert_eq!(config.keys_for("xterm").next_tab, chord("ctrl+Page_Down"));
+    assert_eq!(config.keys_for("xterm").previous_tab, chord("ctrl+Page_Up"));
+    // A non-terminal new class starts from the user's default map.
+    assert_eq!(config.keys_for("other").close_tab, chord("ctrl+F4"));
     // A built-in class keeps what was not overridden.
     assert_eq!(config.keys_for("Ptyxis").next_tab, chord("super+n"));
     assert_eq!(config.keys_for("Ptyxis").delete_word, chord("ctrl+w"));
-    assert_eq!(config.keys_for("other").close_tab, chord("ctrl+F4"));
+    assert_eq!(config.keys_for("Ptyxis").close_tab, chord("ctrl+shift+w"));
 }
 
 #[test]

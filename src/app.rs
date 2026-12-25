@@ -38,6 +38,7 @@ use crate::{
     command::Tab,
     config::{Chord, Config},
     core::{Core, Generation},
+    herdr,
     ipc::{self, Reply, Request},
     labels::{Label, Target, atspi::AtspiScanner, grid},
     messages::{
@@ -148,10 +149,18 @@ fn run_inner(config: Config) -> Result<(), String> {
 
     let (io_ready_tx, io_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let io_incoming = incoming_tx.clone();
+    let io_generation = generation.clone();
     let io_handle = thread::Builder::new()
         .name("dilo-io".into())
         .spawn(move || {
-            io_thread(listener, io_rx, io_incoming, tray, io_ready_tx);
+            io_thread(
+                listener,
+                io_rx,
+                io_incoming,
+                tray,
+                io_ready_tx,
+                io_generation,
+            );
         })
         .map_err(|error| format!("cannot spawn IO thread: {error}"))?;
     match io_ready_rx.recv() {
@@ -325,6 +334,12 @@ fn route_actions(
                     send_complete(io_tx, id, Outcome::Rejected(reason));
                 }
             }
+            Action::Finished { id, outcome } => {
+                if pending.remove(&id).is_some() {
+                    metrics.set_result(id, if outcome.ok() { "ok" } else { "failed" });
+                    send_complete(io_tx, id, outcome);
+                }
+            }
             Action::X11(request) => {
                 match &request {
                     X11Request::ShowLabels {
@@ -332,8 +347,8 @@ fn route_actions(
                     } => {
                         metrics.mark(*id, Step::ActionSent, now);
                         let kind = pending.get(id).map_or("labels", |item| item.kind);
-                        let outcome = if notice.is_some() {
-                            Outcome::Notice
+                        let outcome = if let Some(notice) = *notice {
+                            Outcome::Notice(notice)
                         } else if kind == "click" {
                             Outcome::Zoomed {
                                 count: labels.len(),
@@ -396,9 +411,12 @@ fn route_actions(
                         metrics.set_result(*id, "ok");
                         send_complete(io_tx, *id, Outcome::Executed(kind));
                     }
-                    IoRequest::HerdrTab { id, .. } | IoRequest::Activate { id, .. } => {
+                    IoRequest::HerdrTab { id, .. } => {
                         metrics.mark(*id, Step::ActionSent, now);
-                        let kind = pending.get(id).map_or("tab", |item| item.kind);
+                    }
+                    IoRequest::Activate { id, .. } => {
+                        metrics.mark(*id, Step::ActionSent, now);
+                        let kind = pending.get(id).map_or("click", |item| item.kind);
                         pending.remove(id);
                         metrics.set_result(*id, "ok");
                         send_complete(io_tx, *id, Outcome::Executed(kind));
@@ -515,6 +533,7 @@ fn io_thread(
     incoming: Sender<Incoming>,
     tray: Option<TrayHandle>,
     ready: SyncSender<Result<(), String>>,
+    generation: Generation,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -609,7 +628,23 @@ fn io_thread(
                                 }
                             }
                         }
-                        IoRequest::Activate { .. } | IoRequest::HerdrTab { .. } => {}
+                        IoRequest::HerdrTab { id, generation: request_generation, tab } => {
+                            let herdr_generation = generation.clone();
+                            let done = incoming.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let ok = herdr::Herdr::new()
+                                    .perform(tab, &herdr_generation, request_generation)
+                                    .is_ok();
+                                let _ = done.send(Incoming::Core(CoreEvent::Io(
+                                    IoEvent::HerdrDone {
+                                        id,
+                                        generation: request_generation,
+                                        ok,
+                                    },
+                                )));
+                            });
+                        }
+                        IoRequest::Activate { .. } => {}
                         IoRequest::Transcribe { id, generation, .. } => {
                             let _ = incoming.send(Incoming::Core(CoreEvent::Io(
                                 IoEvent::Transcribed { id, generation, text: None },
@@ -1049,6 +1084,10 @@ enum PerformOutcome {
     Done,
     Cancelled,
     Failed(String),
+    /// The active terminal runs herdr; the tab action belongs to herdr.
+    UseHerdr(Tab),
+    /// The terminal may run herdr, so the action was skipped with a notice.
+    Notice(Notice),
 }
 
 fn chord_names(chord: &Chord) -> Vec<String> {
@@ -1073,6 +1112,7 @@ fn perform_input(
     input: &X11Input,
     config: &Config,
     ui: &X11Ui,
+    active: &ActiveWindowInfo,
     generation: &Generation,
     request_generation: u64,
     action: &Input,
@@ -1090,12 +1130,21 @@ fn perform_input(
             };
         }
         Input::DeleteWord => {
-            let chord = chord_names(&config.keys_for(&ui.active_class).delete_word);
+            let chord = chord_names(&config.keys_for(&active.class).delete_word);
             let names: Vec<&str> = chord.iter().map(String::as_str).collect();
             input.chord(&names)
         }
         Input::Tab(tab) => {
-            let keys = config.keys_for(&ui.active_class);
+            if crate::core::is_terminal_class(&active.class) {
+                match herdr::detect(active.pid) {
+                    herdr::Presence::Active => return PerformOutcome::UseHerdr(*tab),
+                    herdr::Presence::Uncertain => {
+                        return PerformOutcome::Notice(Notice::HerdrUncertain);
+                    }
+                    herdr::Presence::Absent => {}
+                }
+            }
+            let keys = config.keys_for(&active.class);
             let chord = match tab {
                 Tab::Next => &keys.next_tab,
                 Tab::Previous => &keys.previous_tab,
@@ -1185,7 +1234,18 @@ fn handle_x11_request(
                 let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
                 return;
             }
-            match perform_input(input, config, ui, generation, request_generation, &action) {
+            // Read the active window now, not from the last event, so herdr detection
+            // and the key map belong to the window that has focus at this moment.
+            let (active, _) = window_context(x);
+            match perform_input(
+                input,
+                config,
+                ui,
+                &active,
+                generation,
+                request_generation,
+                &action,
+            ) {
                 PerformOutcome::Done => {
                     // Confirm the X server has processed the action before timing it.
                     if let Ok(cookie) = x.conn.get_input_focus() {
@@ -1204,6 +1264,20 @@ fn handle_x11_request(
                     eprintln!("dilo: input failed: {error}");
                     let _ =
                         incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
+                }
+                PerformOutcome::UseHerdr(tab) => {
+                    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::UseHerdr {
+                        id,
+                        generation: request_generation,
+                        tab,
+                    })));
+                }
+                PerformOutcome::Notice(notice) => {
+                    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Notice {
+                        id,
+                        generation: request_generation,
+                        notice,
+                    })));
                 }
             }
         }

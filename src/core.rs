@@ -16,8 +16,8 @@ use crate::{
     config::Config,
     labels::{Label, Target, grid},
     messages::{
-        Action, ActiveWindowInfo, Event, Input, IoEvent, IoRequest, Notice, Rejection, Spoken,
-        SttEvent, SttRequest, X11Event, X11Request,
+        Action, ActiveWindowInfo, Event, Input, IoEvent, IoRequest, Notice, Outcome, Rejection,
+        Spoken, SttEvent, SttRequest, X11Event, X11Request,
     },
     metrics::CommandId,
 };
@@ -157,6 +157,32 @@ impl Core {
                         generation,
                         tab,
                     }));
+                }
+            }
+            Event::X11(X11Event::Notice {
+                id,
+                generation,
+                notice,
+            }) => {
+                if self.generation.is_current(generation) {
+                    self.show_notice(id, generation, notice, now, &mut out);
+                } else {
+                    out.push(Action::Cancelled {
+                        id,
+                        reason: Rejection::Stale,
+                    });
+                }
+            }
+            Event::Io(IoEvent::HerdrDone { id, generation, ok }) => {
+                if self.generation.is_current(generation) {
+                    if ok {
+                        out.push(Action::Finished {
+                            id,
+                            outcome: Outcome::Executed("tab"),
+                        });
+                    } else {
+                        self.show_notice(id, generation, Notice::HerdrFailed, now, &mut out);
+                    }
                 }
             }
             Event::Io(IoEvent::Scanned {
@@ -464,6 +490,31 @@ impl Core {
         self.scan_pending = true;
         self.scan_id = Some(id);
         self.scans
+    }
+
+    /// Shows a short notice in place of any labels and marks its command as done.
+    fn show_notice(
+        &mut self,
+        id: CommandId,
+        generation: u64,
+        notice: Notice,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        self.abandon_scan(out);
+        self.labels.clear();
+        self.overlay_visible = true;
+        self.labels_deadline = None;
+        out.push(Action::X11(X11Request::ShowLabels {
+            id,
+            generation,
+            labels: Vec::new(),
+            notice: Some(notice),
+        }));
+        out.push(Action::Stt(SttRequest::SetLabels(Vec::new())));
+        if self.state == State::Idle {
+            self.labels_deadline = Some(now + self.timeout);
+        }
     }
 
     fn dictating(&self, generation: u64) -> bool {
