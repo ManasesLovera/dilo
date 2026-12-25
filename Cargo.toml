@@ -9,4 +9,7 @@ repository = "https://github.com/ManasesLovera/dilo"
 publish = false
 
 [dependencies]
+atspi = { version = "0.30.0", features = ["tokio"] }
+futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt", "time"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
