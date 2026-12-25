@@ -631,7 +631,13 @@ fn browser_thread(
                     connected.store(true, Ordering::Release);
                 }
                 Ok(None) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                // Another Dilo probing the socket (or a relay that closed before its
+                // hello) is not an error and must not log or delay accepting.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
                 Err(error) => {
                     eprintln!("dilo: browser link error: {error}");
                     thread::sleep(Duration::from_millis(50));
@@ -1151,24 +1157,30 @@ fn io_thread(
                                     )));
                                 }
                                 Ok(client) => {
-                                    let capped = client
-                                        .today_usage()
-                                        .is_ok_and(|usage| usage.cost_usd >= cap - 1e-12);
-                                    if capped {
-                                        let _ = incoming.send(Incoming::Core(CoreEvent::Io(
-                                            IoEvent::DictationUnavailable {
-                                                generation,
-                                                notice: Notice::DictationCap,
-                                            },
-                                        )));
-                                        continue;
-                                    }
                                     let client = Arc::new(client);
                                     let (status_tx, status_rx) =
                                         tokio::sync::watch::channel(WarmStatus::Pending);
                                     let incoming_warm = incoming.clone();
                                     let client_warm = client.clone();
                                     let warm_task = tokio::spawn(async move {
+                                        let check_client = client_warm.clone();
+                                        let capped = tokio::task::spawn_blocking(move || {
+                                            check_client.today_usage()
+                                        })
+                                        .await
+                                        .ok()
+                                        .and_then(Result::ok)
+                                        .is_some_and(|usage| usage.cost_usd >= cap - 1e-12);
+                                        if capped {
+                                            let _ = incoming_warm.send(Incoming::Core(
+                                                CoreEvent::Io(IoEvent::DictationUnavailable {
+                                                    generation,
+                                                    notice: Notice::DictationCap,
+                                                }),
+                                            ));
+                                            let _ = status_tx.send(WarmStatus::Failed);
+                                            return;
+                                        }
                                         let status = match client_warm.warm_up().await {
                                             Ok(()) => WarmStatus::Ready,
                                             Err(error) => {

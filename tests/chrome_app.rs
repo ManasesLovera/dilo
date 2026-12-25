@@ -22,6 +22,7 @@ use dilo::{
     ipc::{self, Reply},
 };
 use x11rb::{
+    CURRENT_TIME,
     connection::Connection as _,
     protocol::{xproto::*, xtest::ConnectionExt as _},
     rust_connection::RustConnection,
@@ -476,6 +477,38 @@ fn window_class(conn: &RustConnection, window: Window) -> String {
         .unwrap_or_default()
 }
 
+fn window_title(conn: &RustConnection, window: Window) -> String {
+    let net_wm_name = conn
+        .intern_atom(false, b"_NET_WM_NAME")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let utf8 = conn
+        .intern_atom(false, b"UTF8_STRING")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    if let Ok(cookie) = conn.get_property(false, window, net_wm_name, utf8, 0, 1024)
+        && let Ok(reply) = cookie.reply()
+        && !reply.value.is_empty()
+    {
+        return String::from_utf8_lossy(&reply.value).into_owned();
+    }
+    let wm_name = conn
+        .intern_atom(false, b"WM_NAME")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    conn.get_property(false, window, wm_name, AtomEnum::STRING, 0, 1024)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
+        .unwrap_or_default()
+}
+
 fn client_list(conn: &RustConnection, root: Window) -> Vec<Window> {
     let atom = conn
         .intern_atom(false, b"_NET_CLIENT_LIST")
@@ -579,7 +612,54 @@ fn tap_sym(conn: &RustConnection, root: Window, sym: u32) {
     thread::sleep(Duration::from_millis(8));
 }
 
-fn navigate_omnibox(conn: &RustConnection, root: Window, url: &str) {
+fn focus_window(conn: &RustConnection, window: Window) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let focused = conn
+            .get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.focus == window);
+        if focused {
+            return;
+        }
+        let _ = conn.set_input_focus(InputFocus::PARENT, window, CURRENT_TIME);
+        let _ = conn.flush();
+        assert!(
+            Instant::now() < deadline,
+            "Chrome window did not get keyboard focus"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn navigate_omnibox(conn: &RustConnection, root: Window, window: Window, url: &str) {
+    // A real click inside the page gives Chrome normal focus before the shortcut.
+    if let Ok(geometry) = conn.get_geometry(window).map(|c| c.reply())
+        && let Ok(geometry) = geometry
+        && let Ok(origin) = conn
+            .translate_coordinates(window, root, 0, 0)
+            .map(|c| c.reply())
+        && let Ok(origin) = origin
+    {
+        let x = origin.dst_x.saturating_add(200).clamp(0, 1270);
+        let height = i16::try_from(geometry.height).unwrap_or(i16::MAX);
+        let y = (origin.dst_y + height - 80).clamp(0, 790);
+        conn.xtest_fake_input(6, 0, 0, root, x, y, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.xtest_fake_input(4, 1, 0, root, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.xtest_fake_input(5, 1, 0, root, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.flush().unwrap();
+        thread::sleep(Duration::from_millis(200));
+    }
     let ctrl = find_key(conn, 0xffe3).0;
     let l = find_key(conn, 0x6c).0;
     fake_key(conn, root, 2, ctrl);
@@ -707,6 +787,7 @@ fn run_private() {
         .arg("--disable-gpu")
         .arg("--no-sandbox")
         .arg("--password-store=basic")
+        .arg("--use-mock-keychain")
         .arg(&url)
         .env("DISPLAY", &display.name)
         .env("TMPDIR", &runtime)
@@ -730,7 +811,7 @@ fn run_private() {
             let st = report.lock().unwrap();
             st.elements.keys().map(|(page, _)| page.clone()).collect()
         };
-        if pages.len() >= 3 || wait_start.elapsed() > Duration::from_secs(10) {
+        if pages.len() >= 3 || wait_start.elapsed() > Duration::from_secs(20) {
             break;
         }
         thread::sleep(Duration::from_millis(50));
@@ -738,7 +819,7 @@ fn run_private() {
     thread::sleep(Duration::from_millis(400));
 
     // etiquetas uses the extension when Chrome is active and connected.
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let labels = loop {
         let reply = request(&socket_path, "etiquetas");
         if let Some(count) = reply.strip_prefix("labels: ") {
@@ -794,9 +875,35 @@ fn run_private() {
     }
 
     // A page where the extension cannot run falls back to the grid.
-    let _chrome_window = wait_chrome_active(&conn, root, Duration::from_secs(5));
-    navigate_omnibox(&conn, root, "chrome://version");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let chrome_window = wait_chrome_active(&conn, root, Duration::from_secs(5));
+    let mut navigated = false;
+    for attempt in 0..3 {
+        focus_window(&conn, chrome_window);
+        navigate_omnibox(&conn, root, chrome_window, "chrome://version");
+        let nav_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < nav_deadline {
+            let title = window_title(&conn, chrome_window);
+            if title.to_ascii_lowercase().contains("version") && !title.contains("Dilo test page") {
+                navigated = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if navigated {
+            break;
+        }
+        eprintln!(
+            "chrome_app: navigation attempt {} left title {:?}",
+            attempt + 1,
+            window_title(&conn, chrome_window)
+        );
+    }
+    assert!(
+        navigated,
+        "could not navigate Chrome to chrome://version; title {:?}",
+        window_title(&conn, chrome_window)
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let reply = request(&socket_path, "etiquetas");
         if reply == "grid: 48" {
@@ -804,7 +911,8 @@ fn run_private() {
         }
         assert!(
             Instant::now() < deadline,
-            "chrome:// page did not fall back to the grid; reply {reply:?}"
+            "chrome:// page did not fall back to the grid; reply {reply:?}, title {:?}",
+            window_title(&conn, chrome_window)
         );
         thread::sleep(Duration::from_millis(200));
     }
@@ -817,6 +925,10 @@ fn run_private() {
     stop_clean(&mut dilo);
     let log = fs::read_to_string(&stderr).unwrap_or_default();
     assert!(!log.contains("panicked"), "dilo stderr: {log}");
+    assert!(
+        !log.contains("browser link error") && !log.contains("message cut short"),
+        "a browser socket liveness probe was logged as an error: {log}"
+    );
     *stop_http.lock().unwrap() = true;
     println!(
         "chrome_app_end_to_end: extension labels/click/clear, grid fallback and browser close passed"

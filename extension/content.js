@@ -313,7 +313,13 @@
     passive: true,
   });
   window.addEventListener("resize", () => clearAndReport("resize"), { passive: true });
-  window.addEventListener("pagehide", () => clearAndReport("navigate"));
+  window.addEventListener("pagehide", () => {
+    clearAndReport("navigate");
+    send({ v: VERSION, type: "unload" });
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) send({ v: VERSION, type: "hello" });
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) clearAndReport("hide");
   });
