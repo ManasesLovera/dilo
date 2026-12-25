@@ -1,0 +1,17 @@
+//! Dilo, a voice remote control for the Linux desktop. See `PLAN.md`.
+
+#![forbid(unsafe_code)]
+
+pub mod audio;
+pub mod browser;
+pub mod command;
+pub mod config;
+pub mod core;
+pub mod labels;
+pub mod messages;
+pub mod metrics;
+pub mod numbers;
+pub mod stt;
+pub mod tray;
+pub mod vad;
+pub mod x11;
