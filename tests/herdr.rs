@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -422,6 +423,73 @@ fn wait_detect(root: u32, expected: Presence) {
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn write_executable(path: &Path, text: &str) {
+    fs::write(path, text).expect("write test script");
+    let mut perms = fs::metadata(path).expect("script metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod test script");
+}
+
+/// Builds a fake Ptyxis process tree whose window process is a `ptyxis` script with
+/// one or two `ptyxis-agent` children. Returns the path of the `ptyxis` process.
+fn fake_ptyxis_tree(dir: &Path, fake: &FakeHerdr, two_agents: bool) -> PathBuf {
+    fs::create_dir_all(dir).expect("create ptyxis tree dir");
+    let agent = dir.join("ptyxis-agent");
+    write_executable(&agent, "#!/bin/sh\n\"$@\" &\nwait\n");
+    let ptyxis = dir.join("ptyxis");
+    let herdr_line = format!("'{}' '{}' &", agent.display(), fake.bin.display());
+    let extra = if two_agents {
+        format!("'{}' /bin/sleep 30 &", agent.display())
+    } else {
+        String::new()
+    };
+    write_executable(
+        &ptyxis,
+        &format!("#!/bin/sh\n{herdr_line}\n{extra}\nwait\n"),
+    );
+    ptyxis
+}
+
+#[test]
+fn detection_handles_ptyxis_service_with_one_agent_and_two_agents() {
+    let _guard = lock_tests();
+    let (temp, fake) = setup("ptyxis", &[("w1", "w1:t1", 1, true)]);
+
+    // The service process owns the window's _NET_WM_PID, but one ptyxis-agent and
+    // one herdr TUI tie the tree to this window.
+    let one = fake_ptyxis_tree(&temp.0.join("service-one-argv"), &fake, false);
+    let service =
+        GroupProc::spawn_script(&format!("exec '{}' --gapplication-service", one.display()));
+    wait_detect(service.pid(), Presence::Active);
+
+    // A regular ptyxis process with one agent is also unambiguous.
+    let one_regular = fake_ptyxis_tree(&temp.0.join("regular-one-argv"), &fake, false);
+    let regular = GroupProc::spawn_script(&format!("exec '{}'", one_regular.display()));
+    wait_detect(regular.pid(), Presence::Active);
+
+    // A second ptyxis-agent in the same process tree makes the mapping ambiguous.
+    let two = fake_ptyxis_tree(&temp.0.join("service-two-argv"), &fake, true);
+    let ambiguous =
+        GroupProc::spawn_script(&format!("exec '{}' --gapplication-service", two.display()));
+    wait_detect(ambiguous.pid(), Presence::Uncertain);
+
+    // A service with one agent and no herdr is still simply absent.
+    let plain_agent = temp.0.join("plain-argv");
+    fs::create_dir_all(&plain_agent).unwrap();
+    let agent = plain_agent.join("ptyxis-agent");
+    write_executable(&agent, "#!/bin/sh\n\"$@\" &\nwait\n");
+    let plain = plain_agent.join("ptyxis");
+    write_executable(
+        &plain,
+        &format!("#!/bin/sh\n'{}' /bin/sleep 30 &\nwait\n", agent.display()),
+    );
+    let absent = GroupProc::spawn_script(&format!(
+        "exec '{}' --gapplication-service",
+        plain.display()
+    ));
+    wait_detect(absent.pid(), Presence::Absent);
 }
 
 #[test]

@@ -87,7 +87,7 @@ apps; Ctrl+Shift+W closes a terminal tab. Terminals are detected by window class
 Keys can be overridden per app in `$XDG_CONFIG_HOME/dilo/config.toml`:
 
 ```toml
-[keys."org.gnome.Ptyxis"]
+[keys."ptyxis"]
 delete_word = "ctrl+w"
 next_tab = "ctrl+Page_Down"
 previous_tab = "ctrl+Page_Up"
@@ -98,9 +98,9 @@ close_tab = "ctrl+shift+w"
 terminal runs herdr, tab commands control herdr's own tabs through `herdr tab`
 (`list`, `focus` and `close`), staying inside the focused tab's workspace and
 wrapping around. Dilo ties herdr to the active terminal window through its
-`_NET_WM_PID` process tree and requires exactly one herdr TUI process. If that is
-uncertain, or herdr fails or times out, Dilo shows a notice, presses no keys and
-closes nothing.
+`_NET_WM_PID` process tree and requires exactly one herdr TUI process (and for
+Ptyxis, exactly one `ptyxis-agent`). If that is uncertain, or herdr fails or
+times out, Dilo shows a notice, presses no keys and closes nothing.
 
 ### Chrome accessibility flag
 

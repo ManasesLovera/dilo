@@ -19,7 +19,7 @@ use std::{
 use dilo::ipc::{self, Reply};
 use x11rb::{
     connection::Connection as _,
-    protocol::{Event, xproto::*},
+    protocol::{Event, xproto::*, xtest::ConnectionExt as _},
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
@@ -518,6 +518,48 @@ fn wait_xterm_active(conn: &RustConnection, root: Window, pid: u32) -> Window {
         }
         thread::sleep(Duration::from_millis(30));
     }
+}
+
+fn find_key(conn: &RustConnection, sym: u32) -> (u8, bool) {
+    let setup = conn.setup();
+    let count = setup.max_keycode - setup.min_keycode + 1;
+    let reply = conn
+        .get_keyboard_mapping(setup.min_keycode, count)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let per = reply.keysyms_per_keycode as usize;
+    for keycode in setup.min_keycode..=setup.max_keycode {
+        let start = (keycode - setup.min_keycode) as usize * per;
+        let row = &reply.keysyms[start..start + per];
+        if row.first() == Some(&sym) {
+            return (keycode, false);
+        }
+        if row.get(1) == Some(&sym) {
+            return (keycode, true);
+        }
+    }
+    panic!("keysym {sym:#x} not on keyboard");
+}
+
+fn fake_key(conn: &RustConnection, root: Window, kind: u8, detail: u8) {
+    conn.xtest_fake_input(kind, detail, 0, root, 0, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.flush().unwrap();
+}
+
+fn press_hotkey(conn: &RustConnection, root: Window) {
+    let super_code = find_key(conn, 0xffeb).0;
+    let space_code = find_key(conn, 0x20).0;
+    fake_key(conn, root, 2, super_code);
+    thread::sleep(Duration::from_millis(10));
+    fake_key(conn, root, 2, space_code);
+    fake_key(conn, root, 3, space_code);
+    thread::sleep(Duration::from_millis(10));
+    fake_key(conn, root, 3, super_code);
+    thread::sleep(Duration::from_millis(40));
 }
 
 fn wait_window_active(conn: &RustConnection, root: Window, window: Window) {
@@ -1342,6 +1384,59 @@ fn run_private() {
     fake.clear_calls();
     assert_eq!(ok(&socket_path, "siguiente pestaña"), "tab: ok");
     assert!(!fake.calls().is_empty());
+
+    // Super+Space cancellation while herdr hangs settles the waiting client at once.
+    // First press starts Listening from Idle; the second press cancels that session.
+    press_hotkey(&conn, root);
+    thread::sleep(Duration::from_millis(120));
+    fake.set_hang(true);
+    fake.clear_sleepers();
+    fake.clear_calls();
+    let hung_cancel = request_in_thread(&socket_path, "cierra pestaña");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !fake.calls().iter().any(|call| call == "tab list") {
+        assert!(
+            Instant::now() < deadline,
+            "hung herdr list was not started for the hotkey cancel test"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let cancel_at = Instant::now();
+    press_hotkey(&conn, root);
+    let cancelled = hung_cancel
+        .recv_timeout(Duration::from_secs(2))
+        .expect("hotkey-cancelled herdr client must be answered promptly");
+    let cancel_delay = cancel_at.elapsed();
+    assert!(
+        matches!(&cancelled, Ok(Reply::Error { message }) if message == "rejected: stale"),
+        "unexpected hotkey-cancel reply: {cancelled:?}"
+    );
+    assert!(
+        cancel_delay < Duration::from_secs(1),
+        "hotkey cancellation took {cancel_delay:?}"
+    );
+    assert_eq!(
+        fake.state(),
+        state_before,
+        "cancelled herdr must close nothing"
+    );
+    for pid in fake.sleeper_pids() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "hotkey-cancelled herdr process {pid} survived"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fake.set_hang(false);
+    fake.clear_sleepers();
+    fake.clear_calls();
+    println!(
+        "herdr cancel: Super+Space settled a hung herdr action without waiting for the timeout"
+    );
+
     let tui_pid: u32 = lines(&fake.dir.join("tui"))
         .first()
         .and_then(|line| line.split_whitespace().nth(1))

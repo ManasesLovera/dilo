@@ -233,6 +233,43 @@ fn set_active_window(conn: &RustConnection, root: Window, target: Window) {
     conn.flush().unwrap();
 }
 
+fn set_input_focus_only(conn: &RustConnection, focus: Window) {
+    conn.set_input_focus(InputFocus::PARENT, focus, CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.flush().unwrap();
+}
+
+fn set_active_property_only(conn: &RustConnection, root: Window, target: Window) {
+    let atom = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    conn.change_property32(PropMode::REPLACE, root, atom, AtomEnum::WINDOW, &[target])
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.flush().unwrap();
+}
+
+fn active_window_property(conn: &RustConnection, root: Window) -> Option<Window> {
+    let atom = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::WINDOW, 0, 1)
+        .unwrap()
+        .reply()
+        .unwrap();
+    reply.value32().and_then(|mut values| values.next())
+}
+
 fn create_test_window(
     conn: &RustConnection,
     root: Window,
@@ -839,6 +876,45 @@ fn focus_change_stops_typing() {
 
     let _ = conn.destroy_window(target_a);
     let _ = conn.destroy_window(target_b);
+}
+
+#[test]
+fn focus_moved_to_none_root_pointer_root_or_another_window_stops_typing() {
+    let Some((_guard, display)) = private_display() else {
+        return;
+    };
+    let (conn, screen_num) = display.connect();
+    let root = conn.setup().roots[screen_num].root;
+    let target = create_test_window(&conn, root, 10, 10, 400, 100, EventMask::KEY_PRESS);
+    let other = create_test_window(&conn, root, 420, 10, 400, 100, EventMask::KEY_PRESS);
+
+    for focus in [0, 1, root, other] {
+        set_active_window(&conn, root, target);
+        thread::sleep(Duration::from_millis(60));
+        // Move the X input focus away, then put the active-window property back on
+        // the old window to model a WM whose property has not caught up yet.
+        set_input_focus_only(&conn, focus);
+        thread::sleep(Duration::from_millis(30));
+        set_active_property_only(&conn, root, target);
+        assert_eq!(active_window_property(&conn, root), Some(target));
+
+        let x = X11::connect_display(Some(&display.name)).expect("X11 connect");
+        let input = Input::new(&x);
+        let generation = Generation::default();
+        assert!(
+            !input
+                .type_text("hola mundo", &generation, 0, target)
+                .unwrap(),
+            "focus {focus} must stop typing even while _NET_ACTIVE_WINDOW still names the target"
+        );
+        assert_eq!(
+            active_window_property(&conn, root),
+            Some(target),
+            "the active property must remain on the old window for this test"
+        );
+    }
+    let _ = conn.destroy_window(target);
+    let _ = conn.destroy_window(other);
 }
 
 #[test]

@@ -13,7 +13,7 @@
 //! [apps]
 //! navegador = "google-chrome" # Chrome always gets --force-renderer-accessibility
 //!
-//! [keys."org.gnome.Ptyxis"]   # window class, or "default"
+//! [keys."ptyxis"]   # window class, or "default"
 //! delete_word = "ctrl+w"
 //! next_tab = "ctrl+Page_Down"
 //! previous_tab = "ctrl+Page_Up"

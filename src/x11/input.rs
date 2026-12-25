@@ -340,7 +340,9 @@ fn current_active(x11: &X11) -> Window {
 
 /// Whether `expected` still has keyboard focus. The active-window property and the X
 /// input focus can update in either order when the user switches windows; checking
-/// both stops typing at the first sign of a change.
+/// both stops typing at the first sign of a change. Focus must be on the expected
+/// window or a child window (GTK focuses an input window inside its toplevel); root,
+/// PointerRoot, None or another window all mean focus moved away.
 fn window_focused(x11: &X11, expected: Window) -> bool {
     if current_active(x11) != expected {
         return false;
@@ -352,11 +354,7 @@ fn window_focused(x11: &X11, expected: Window) -> bool {
         return false;
     };
     let focus = reply.focus;
-    focus == expected
-        || focus == x11.root
-        || focus <= 1
-        || is_ancestor(x11, expected, focus)
-        || is_ancestor(x11, focus, expected)
+    focus == expected || is_ancestor(x11, expected, focus)
 }
 
 /// Whether `ancestor` is `window` or one of its X parents.

@@ -373,13 +373,20 @@ fn stale_work_is_discarded() {
     let actions = rig.say_at(old_generation, "enter");
     assert_eq!(rejection(&actions), Some(Rejection::Stale));
     assert!(inputs(&actions).is_empty());
-    // A tab request bounced back by the X11 thread.
+    // A tab request bounced back by the X11 thread settles its waiting client.
+    let id = CommandId::next();
     let actions = rig.send(Event::X11(X11Event::UseHerdr {
-        id: CommandId::next(),
+        id,
         generation: old_generation,
         tab: Tab::Next,
     }));
-    assert!(actions.is_empty());
+    assert_eq!(
+        actions,
+        [Action::Cancelled {
+            id,
+            reason: Rejection::Stale,
+        }]
+    );
     // Stop is honored however old it is.
     rig.say_at(old_generation, "stop");
     assert_eq!(rig.core.state(), State::Idle);
@@ -905,7 +912,7 @@ fn herdr_requests_forward_and_uncertainty_shows_a_notice() {
 }
 
 #[test]
-fn herdr_results_settle_or_show_a_notice_and_stale_results_are_ignored() {
+fn herdr_results_settle_or_show_a_notice_and_stale_results_cancel() {
     let mut rig = Rig::new();
     let id = CommandId::next();
     let generation = rig.generation.current();
@@ -930,21 +937,74 @@ fn herdr_results_settle_or_show_a_notice_and_stale_results_are_ignored() {
     assert!(labels.is_empty());
     assert_eq!(notice, Some(Notice::HerdrFailed));
 
-    assert!(
+    assert_eq!(
         rig.send(Event::Io(IoEvent::HerdrDone {
             id,
             generation: generation + 1,
             ok: true,
-        }))
-        .is_empty()
-    );
-    assert!(
-        rig.send(Event::X11(X11Event::Notice {
+        })),
+        [Action::Cancelled {
             id,
+            reason: Rejection::Stale,
+        }]
+    );
+    let notice_id = CommandId::next();
+    assert_eq!(
+        rig.send(Event::X11(X11Event::Notice {
+            id: notice_id,
             generation: generation + 1,
             notice: Notice::HerdrFailed,
-        }))
-        .iter()
-        .all(|action| !matches!(action, Action::X11(X11Request::ShowLabels { .. })))
+        })),
+        [Action::Cancelled {
+            id: notice_id,
+            reason: Rejection::Stale,
+        }]
+    );
+}
+
+#[test]
+fn hotkey_cancel_settles_a_herdr_action_that_returns_late() {
+    let mut rig = Rig::new();
+    rig.wake();
+    let id = CommandId::next();
+    let generation = rig.generation.current();
+    let actions = rig.send(Event::X11(X11Event::UseHerdr {
+        id,
+        generation,
+        tab: Tab::Close,
+    }));
+    assert!(matches!(
+        actions[..],
+        [Action::Io(IoRequest::HerdrTab {
+            tab: Tab::Close,
+            ..
+        })]
+    ));
+    // Super+Space while listening cancels the generation; the app does not clear
+    // pending entries for that cancel, so the late herdr event must settle it.
+    rig.hotkey();
+    assert_ne!(rig.generation.current(), generation);
+    assert_eq!(
+        rig.send(Event::Io(IoEvent::HerdrDone {
+            id,
+            generation,
+            ok: false,
+        })),
+        [Action::Cancelled {
+            id,
+            reason: Rejection::Stale,
+        }]
+    );
+    let other = CommandId::next();
+    assert_eq!(
+        rig.send(Event::X11(X11Event::UseHerdr {
+            id: other,
+            generation,
+            tab: Tab::Next,
+        })),
+        [Action::Cancelled {
+            id: other,
+            reason: Rejection::Stale,
+        }]
     );
 }

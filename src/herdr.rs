@@ -366,7 +366,6 @@ pub fn detect(window_pid: u32) -> Presence {
     }
 
     let mut root_comm = String::new();
-    let mut root_args: Vec<String> = Vec::new();
     let mut herdr_clients = 0usize;
     let mut ptyxis_agents = 0usize;
     for &pid in &seen {
@@ -385,7 +384,6 @@ pub fn detect(window_pid: u32) -> Presence {
         let args = parse_cmdline(&cmdline);
         if pid == window_pid {
             root_comm = comm.clone();
-            root_args = args.clone();
         }
         if comm == "ptyxis-agent" {
             ptyxis_agents += 1;
@@ -413,14 +411,20 @@ pub fn detect(window_pid: u32) -> Presence {
     if herdr_clients > 1 || ptyxis_agents > 1 {
         return Presence::Uncertain;
     }
-    // These terminals share one process across several windows, so a herdr client in
-    // the same process tree does not prove that this window shows herdr.
+    // These terminals share one process across several windows without a per-window
+    // agent count, so a herdr client in the tree does not prove which window shows it.
     let shared_terminal = matches!(
         root_comm.as_str(),
         "gnome-terminal-server" | "xfce4-terminal" | "konsole"
-    ) || (root_comm == "ptyxis"
-        && root_args.iter().any(|arg| arg == "--gapplication-service"));
+    );
     if shared_terminal {
+        return Presence::Uncertain;
+    }
+    // Ptyxis gives each window its own ptyxis-agent under the window's ptyxis
+    // process, including the shared --gapplication-service process. Exactly one
+    // agent in the tree ties the single herdr TUI to this window; two agents or none
+    // cannot.
+    if root_comm == "ptyxis" && ptyxis_agents != 1 {
         return Presence::Uncertain;
     }
     Presence::Active

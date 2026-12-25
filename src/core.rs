@@ -157,6 +157,11 @@ impl Core {
                         generation,
                         tab,
                     }));
+                } else {
+                    out.push(Action::Cancelled {
+                        id,
+                        reason: Rejection::Stale,
+                    });
                 }
             }
             Event::X11(X11Event::Notice {
@@ -183,6 +188,11 @@ impl Core {
                     } else {
                         self.show_notice(id, generation, Notice::HerdrFailed, now, &mut out);
                     }
+                } else {
+                    out.push(Action::Cancelled {
+                        id,
+                        reason: Rejection::Stale,
+                    });
                 }
             }
             Event::Io(IoEvent::Scanned {
