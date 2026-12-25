@@ -1,10 +1,29 @@
 //! XTEST pointer and keyboard input, including temporary Unicode key mappings.
+//!
+//! Temporary Unicode keycodes are restored when [`Input`] is dropped and when the
+//! process receives `SIGTERM` or `SIGINT`. `SIGKILL` cannot be caught, so a process
+//! killed with `SIGKILL` leaves its temporary keycodes in place until the X server
+//! resets or the keyboard layout is reloaded.
 
-use std::{cell::RefCell, collections::HashMap, thread, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{
+        Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
+use signal_hook::{
+    consts::signal::{SIGINT, SIGTERM},
+    iterator::Signals,
+};
 use x11rb::{
     connection::Connection as _,
     protocol::{xproto::*, xtest::ConnectionExt as _},
+    rust_connection::RustConnection,
 };
 use xkeysym::Keysym;
 
@@ -25,11 +44,105 @@ const KEYSYM_SHIFT_R: u32 = 0xffe2;
 
 const TYPE_BATCH_SIZE: usize = 4;
 const TYPE_BATCH_DELAY: Duration = Duration::from_millis(1);
+// Give target clients a moment to consume the final XTEST key events before restoring
+// temporary keysyms; XTEST request completion only means the server queued them.
+const RESTORE_SETTLE_DELAY: Duration = Duration::from_millis(40);
+
+#[derive(Clone)]
+struct MappingRestore {
+    owner: u64,
+    display: Option<String>,
+    code: Keycode,
+    per_code: u8,
+    original: Vec<u32>,
+}
+
+static NEXT_MAP_ID: AtomicU64 = AtomicU64::new(1);
+static MAPPING_RESTORES: OnceLock<Mutex<Vec<MappingRestore>>> = OnceLock::new();
+static SIGNAL_HANDLER: OnceLock<()> = OnceLock::new();
+
+fn mapping_restores() -> &'static Mutex<Vec<MappingRestore>> {
+    MAPPING_RESTORES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn lock_mapping_restores() -> MutexGuard<'static, Vec<MappingRestore>> {
+    mapping_restores()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn register_mapping(entry: MappingRestore) {
+    lock_mapping_restores().push(entry);
+}
+
+fn remove_mapping(owner: u64, code: Keycode) {
+    lock_mapping_restores().retain(|entry| entry.owner != owner || entry.code != code);
+}
+
+fn remove_owner(owner: u64) {
+    lock_mapping_restores().retain(|entry| entry.owner != owner);
+}
+
+fn restore_entries(entries: Vec<MappingRestore>) {
+    let mut by_display: HashMap<Option<String>, Vec<MappingRestore>> = HashMap::new();
+    for entry in entries {
+        by_display
+            .entry(entry.display.clone())
+            .or_default()
+            .push(entry);
+    }
+    for (display, entries) in by_display {
+        let Ok((conn, _)) = RustConnection::connect(display.as_deref()) else {
+            continue;
+        };
+        for entry in entries {
+            if let Ok(cookie) =
+                conn.change_keyboard_mapping(1, entry.code, entry.per_code, &entry.original)
+            {
+                let _ = cookie.check();
+            }
+        }
+        let _ = conn.flush();
+        // Round-trip so the server has applied the restored mapping before we return.
+        if let Ok(cookie) = conn.get_input_focus() {
+            let _ = cookie.reply();
+        }
+    }
+}
+
+fn restore_all_mappings() {
+    let entries = {
+        let mut guard = lock_mapping_restores();
+        if guard.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *guard)
+    };
+    thread::sleep(RESTORE_SETTLE_DELAY);
+    restore_entries(entries);
+}
+
+fn install_signal_handler() {
+    let _ = SIGNAL_HANDLER.get_or_init(|| {
+        let Ok(mut signals) = Signals::new([SIGTERM, SIGINT]) else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("dilo-x11-signal".into())
+            .spawn(move || {
+                if let Some(signal) = signals.forever().next() {
+                    restore_all_mappings();
+                    let _ = signal_hook::low_level::emulate_default_handler(signal);
+                    std::process::exit(128 + signal);
+                }
+            });
+    });
+}
 
 /// Sends pointer, scroll, key, chord, and Unicode typing events through XTEST.
 ///
 /// Any spare keycodes temporarily remapped for Unicode characters are restored when
-/// this value is dropped.
+/// this value is dropped, or on `SIGTERM`/`SIGINT`.
 pub struct Input<'a> {
     x11: &'a X11,
     unicode: RefCell<Option<UnicodeMap<'a>>>,
@@ -176,10 +289,10 @@ impl<'a> Input<'a> {
     }
 
     fn fake(&self, kind: u8, detail: u8) -> Result<()> {
-        let _cookie = self
-            .x11
+        self.x11
             .conn
-            .xtest_fake_input(kind, detail, 0, self.x11.root, 0, 0, 0)?;
+            .xtest_fake_input(kind, detail, 0, self.x11.root, 0, 0, 0)?
+            .check()?;
         Ok(())
     }
 
@@ -313,6 +426,8 @@ impl Keymap {
 }
 
 struct UnicodeMap<'a> {
+    id: u64,
+    display: Option<String>,
     x11: &'a X11,
     keymap: Keymap,
     resolved: HashMap<char, (Keycode, bool)>,
@@ -322,9 +437,12 @@ struct UnicodeMap<'a> {
 
 impl<'a> UnicodeMap<'a> {
     fn new(x11: &'a X11) -> Result<Self> {
+        install_signal_handler();
         let keymap = Keymap::load(x11)?;
         let spare = keymap.spare_keycodes();
         Ok(Self {
+            id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
+            display: x11.display_name().map(str::to_owned),
             x11,
             keymap,
             resolved: HashMap::new(),
@@ -353,14 +471,30 @@ impl<'a> UnicodeMap<'a> {
         if row.len() > 1 {
             row[1] = sym;
         }
-        self.x11
-            .conn
-            .change_keyboard_mapping(1, code, self.keymap.per_code, &row)?
-            .check()?;
+        register_mapping(MappingRestore {
+            owner: self.id,
+            display: self.display.clone(),
+            code,
+            per_code: self.keymap.per_code,
+            original: original.clone(),
+        });
+        let result =
+            match self
+                .x11
+                .conn
+                .change_keyboard_mapping(1, code, self.keymap.per_code, &row)
+            {
+                Ok(cookie) => cookie.check().map_err(X11Error::from),
+                Err(e) => Err(X11Error::from(e)),
+            };
+        if let Err(e) = result {
+            remove_mapping(self.id, code);
+            return Err(e);
+        }
+        self.modified.push((code, original));
         self.x11.conn.flush()?;
         // Ensure the server has processed the mapping change before emitting XTEST keys.
         let _ = self.x11.conn.get_input_focus()?.reply();
-        self.modified.push((code, original));
         self.resolved.insert(ch, (code, false));
         Ok((code, false))
     }
@@ -369,8 +503,10 @@ impl<'a> UnicodeMap<'a> {
 impl Drop for UnicodeMap<'_> {
     fn drop(&mut self) {
         if self.modified.is_empty() {
+            remove_owner(self.id);
             return;
         }
+        thread::sleep(RESTORE_SETTLE_DELAY);
         for (code, original) in self.modified.drain(..) {
             let _ = self
                 .x11
@@ -378,6 +514,10 @@ impl Drop for UnicodeMap<'_> {
                 .change_keyboard_mapping(1, code, self.keymap.per_code, &original);
         }
         let _ = self.x11.conn.flush();
+        if let Ok(cookie) = self.x11.conn.get_input_focus() {
+            let _ = cookie.reply();
+        }
+        remove_owner(self.id);
     }
 }
 

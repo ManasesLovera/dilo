@@ -94,12 +94,22 @@ pub struct X11 {
     super_mask: u16,
     grabbed_masks: Vec<u16>,
     has_randr: bool,
+    display: Option<String>,
 }
 
 impl X11 {
+    /// Connects to the display named by `DISPLAY`.
     pub fn connect() -> Result<Self> {
+        Self::connect_display(None)
+    }
+
+    /// Connects to `display`, or to `DISPLAY` when it is `None`.
+    ///
+    /// Passing an explicit display name lets tests and the signal-restore path avoid
+    /// touching an ambient display.
+    pub fn connect_display(display: Option<&str>) -> Result<Self> {
         let (conn, screen_num) =
-            RustConnection::connect(None).map_err(|e| X11Error::Connect(e.to_string()))?;
+            RustConnection::connect(display).map_err(|e| X11Error::Connect(e.to_string()))?;
         let root = conn.setup().roots[screen_num].root;
 
         for (ext, name) in [
@@ -127,9 +137,14 @@ impl X11 {
             super_mask,
             grabbed_masks: Vec::new(),
             has_randr,
+            display: display.map(str::to_owned),
         };
         x11.grab_hotkey(&lock_masks)?;
         Ok(x11)
+    }
+
+    pub(crate) fn display_name(&self) -> Option<&str> {
+        self.display.as_deref()
     }
 
     pub fn active_window_id(&self) -> Window {
@@ -237,6 +252,11 @@ impl X11 {
 
     pub fn next_event(&self) -> Result<Event> {
         self.conn.wait_for_event().map_err(Into::into)
+    }
+
+    /// Returns an event that is already queued without blocking.
+    pub fn poll_event(&self) -> Result<Option<Event>> {
+        self.conn.poll_for_event().map_err(Into::into)
     }
 
     pub fn is_hotkey(&self, event: &Event) -> bool {

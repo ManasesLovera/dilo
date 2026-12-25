@@ -1,9 +1,12 @@
-//! X11 acceptance tests. Run under a private Xvfb/xfwm4 display (`DISPLAY` set,
-//! `WAYLAND_DISPLAY` unset). Skips cleanly when `DISPLAY` is absent.
+//! X11 acceptance tests. Each test starts its own private Xvfb display with xfwm4 and
+//! never connects to an ambient display. Skips cleanly when Xvfb, xfwm4 or setxkbmap
+//! is unavailable.
 
 use std::{
-    process::Command,
-    sync::Mutex,
+    io::{BufRead, BufReader, Write},
+    os::unix::process::ExitStatusExt,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -16,30 +19,199 @@ use dilo::{
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME,
     connection::Connection as _,
-    protocol::{Event, xproto::*},
+    protocol::{Event, xproto::*, xtest::ConnectionExt as _},
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
 use xkeysym::Keysym;
 
-// Serialize tests because they share the Xvfb display's hotkey grab, active window, and keymap.
-static X11_LOCK: Mutex<()> = Mutex::new(());
+const X_TEST_KEY_PRESS: u8 = 2;
+const X_TEST_KEY_RELEASE: u8 = 3;
+const KEYSYM_SPACE: u32 = 0x0020;
+const KEYSYM_SUPER_L: u32 = 0xffeb;
+const KEYSYM_SUPER_R: u32 = 0xffec;
+const KEYSYM_NUM_LOCK: u32 = 0xff7f;
+const KEYSYM_CAPS_LOCK: u32 = 0xffe5;
 
-fn lock_x11() -> std::sync::MutexGuard<'static, ()> {
-    X11_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+// Serialize tests so at most one private Xvfb and xfwm4 pair runs at a time.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_tests() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn x11_available() -> Option<(RustConnection, usize)> {
-    if std::env::var_os("DISPLAY").is_none() {
-        eprintln!("skipping X11 acceptance test: DISPLAY is unset");
-        return None;
-    }
-    match RustConnection::connect(None) {
-        Ok(c) => Some(c),
-        Err(err) => {
-            eprintln!("skipping X11 acceptance test: cannot connect to X11 ({err})");
-            None
+struct TestDisplay {
+    name: String,
+    xvfb: Child,
+    xfwm4: Option<Child>,
+}
+
+impl TestDisplay {
+    fn start() -> Option<Self> {
+        let mut xvfb = match Command::new("Xvfb")
+            .args([
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                "1920x1080x24",
+                "-nolisten",
+                "tcp",
+            ])
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping X11 test: cannot start Xvfb ({err})");
+                return None;
+            }
+            Err(err) => panic!("cannot start Xvfb: {err}"),
+        };
+        let Some(stdout) = xvfb.stdout.take() else {
+            let _ = xvfb.kill();
+            let _ = xvfb.wait();
+            eprintln!("skipping X11 test: Xvfb has no stdout pipe");
+            return None;
+        };
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            let result = BufReader::new(stdout).read_line(&mut line);
+            let _ = tx.send(result.map(|_| line));
+        });
+        let display_number = match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(line)) => line.trim().to_owned(),
+            Ok(Err(err)) => {
+                stop_child(&mut xvfb);
+                panic!("cannot read Xvfb display number: {err}");
+            }
+            Err(_) => {
+                stop_child(&mut xvfb);
+                panic!("Xvfb did not report a display number within 30s");
+            }
+        };
+        if display_number.is_empty() {
+            stop_child(&mut xvfb);
+            panic!("Xvfb reported an empty display number");
         }
+        let name = format!(":{display_number}");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match RustConnection::connect(Some(&name)) {
+                Ok(_) => break,
+                Err(err) if Instant::now() >= deadline => {
+                    stop_child(&mut xvfb);
+                    panic!("Xvfb display {name} is not ready: {err}");
+                }
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+
+        let xfwm4 = match Command::new("xfwm4")
+            .args(["--compositor=off"])
+            .env("DISPLAY", &name)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("SESSION_MANAGER")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping X11 test: cannot start xfwm4 ({err})");
+                stop_child(&mut xvfb);
+                return None;
+            }
+            Err(err) => {
+                stop_child(&mut xvfb);
+                panic!("cannot start xfwm4: {err}");
+            }
+        };
+        let display = Self {
+            name,
+            xvfb,
+            xfwm4: Some(xfwm4),
+        };
+        if !display.wait_for_window_manager() {
+            panic!("xfwm4 did not become ready within 30s");
+        }
+        Some(display)
+    }
+
+    fn wait_for_window_manager(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Ok((conn, screen_num)) = RustConnection::connect(Some(&self.name)) {
+                let root = conn.setup().roots[screen_num].root;
+                if let Ok(atom_cookie) = conn.intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")
+                    && let Ok(atom_reply) = atom_cookie.reply()
+                    && let Ok(cookie) =
+                        conn.get_property(false, root, atom_reply.atom, AtomEnum::WINDOW, 0, 1)
+                    && let Ok(reply) = cookie.reply()
+                    && reply
+                        .value32()
+                        .and_then(|mut values| values.next())
+                        .is_some()
+                {
+                    return true;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn connect(&self) -> (RustConnection, usize) {
+        RustConnection::connect(Some(&self.name)).expect("connect to private Xvfb")
+    }
+}
+
+impl Drop for TestDisplay {
+    fn drop(&mut self) {
+        if let Some(mut wm) = self.xfwm4.take() {
+            stop_child(&mut wm);
+        }
+        stop_child(&mut self.xvfb);
+    }
+}
+
+fn stop_child(child: &mut Child) {
+    let pid = child.id();
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    if wait_for_exit(child, Duration::from_secs(2)).is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn private_display() -> Option<(MutexGuard<'static, ()>, TestDisplay)> {
+    let guard = lock_tests();
+    TestDisplay::start().map(|display| (guard, display))
+}
+
+fn set_layout(display: &str, layout: &str) -> bool {
+    match Command::new("setxkbmap")
+        .args(["-layout", layout])
+        .env("DISPLAY", display)
+        .env_remove("WAYLAND_DISPLAY")
+        .status()
+    {
+        Ok(status) if status.success() => true,
+        Ok(status) => panic!("setxkbmap -layout {layout} failed ({status})"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping X11 layout test: cannot run setxkbmap ({err})");
+            false
+        }
+        Err(err) => panic!("cannot run setxkbmap: {err}"),
     }
 }
 
@@ -82,7 +254,9 @@ fn create_test_window(
         0,
         WindowClass::INPUT_OUTPUT,
         COPY_FROM_PARENT,
-        &CreateWindowAux::new().event_mask(event_mask),
+        &CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(event_mask),
     )
     .unwrap()
     .check()
@@ -146,19 +320,125 @@ fn decode_typed_keys(conn: &RustConnection, timeout: Duration) -> (String, bool)
     (out, saw_return)
 }
 
+fn find_keycode(conn: &RustConnection, keysym: u32) -> Option<u8> {
+    let setup = conn.setup();
+    let count = setup.max_keycode - setup.min_keycode + 1;
+    let reply = conn
+        .get_keyboard_mapping(setup.min_keycode, count)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let per = reply.keysyms_per_keycode as usize;
+    (setup.min_keycode..=setup.max_keycode).find(|&keycode| {
+        let start = (keycode - setup.min_keycode) as usize * per;
+        reply.keysyms[start..start + per].contains(&keysym)
+    })
+}
+
+fn modifier_mask_for_keysym(conn: &RustConnection, keysym: u32) -> Option<u16> {
+    let mods = conn.get_modifier_mapping().unwrap().reply().unwrap();
+    let per_mod = mods.keycodes_per_modifier() as usize;
+    if per_mod == 0 {
+        return None;
+    }
+    let setup = conn.setup();
+    let count = setup.max_keycode - setup.min_keycode + 1;
+    let map = conn
+        .get_keyboard_mapping(setup.min_keycode, count)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let per = map.keysyms_per_keycode as usize;
+    for (idx, &keycode) in mods.keycodes.iter().enumerate() {
+        if keycode == 0 {
+            continue;
+        }
+        let start = (keycode - setup.min_keycode) as usize * per;
+        if map.keysyms[start..start + per].contains(&keysym) {
+            return Some(1u16 << (idx / per_mod));
+        }
+    }
+    None
+}
+
+fn probe_key_state(conn: &RustConnection, root: Window, probe: Window, keycode: u8) -> u16 {
+    drain_events(conn);
+    conn.xtest_fake_input(X_TEST_KEY_PRESS, keycode, 0, root, 0, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.xtest_fake_input(X_TEST_KEY_RELEASE, keycode, 0, root, 0, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(Event::KeyPress(event)) = conn.poll_for_event().unwrap()
+            && event.event == probe
+        {
+            return u16::from(event.state);
+        }
+        assert!(Instant::now() < deadline, "probe KeyPress did not arrive");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn press_keycode(conn: &RustConnection, root: Window, keycode: u8) {
+    conn.xtest_fake_input(X_TEST_KEY_PRESS, keycode, 0, root, 0, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.xtest_fake_input(X_TEST_KEY_RELEASE, keycode, 0, root, 0, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.flush().unwrap();
+    let _ = conn.get_input_focus().unwrap().reply().unwrap();
+}
+
+fn wait_hotkey_event(x: &X11) -> Event {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(event) = x.poll_event().unwrap()
+            && matches!(event, Event::KeyPress(_))
+        {
+            return event;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Super+Space did not arrive through the grab"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn overlay_passes_clicks_through_and_input_click_hits_target() {
-    let _guard = lock_x11();
-    let Some((conn, screen_num)) = x11_available() else {
+    let Some((_guard, display)) = private_display() else {
         return;
     };
+    let (conn, screen_num) = display.connect();
     let root = conn.setup().roots[screen_num].root;
     let target = create_test_window(&conn, root, 40, 40, 160, 100, EventMask::BUTTON_PRESS);
     set_active_window(&conn, root, target);
     thread::sleep(Duration::from_millis(50));
     drain_events(&conn);
 
-    let x = X11::connect().expect("X11 + extensions + hotkey grab");
+    let x = X11::connect_display(Some(&display.name)).expect("X11 + extensions + hotkey grab");
     let overlay = Overlay::new(&x).expect("ARGB click-through overlay");
 
     let attrs = conn
@@ -226,12 +506,12 @@ fn overlay_passes_clicks_through_and_input_click_hits_target() {
 
 #[test]
 fn hotkey_grab_reports_error_when_taken() {
-    let _guard = lock_x11();
-    if x11_available().is_none() {
+    let Some((_guard, display)) = private_display() else {
         return;
-    }
-    let _first = X11::connect().expect("first Super+Space grab should succeed");
-    let err = match X11::connect() {
+    };
+    let _first =
+        X11::connect_display(Some(&display.name)).expect("first Super+Space grab should succeed");
+    let err = match X11::connect_display(Some(&display.name)) {
         Ok(_) => panic!("second Super+Space grab should fail with HotkeyTaken"),
         Err(e) => e,
     };
@@ -243,11 +523,118 @@ fn hotkey_grab_reports_error_when_taken() {
 }
 
 #[test]
-fn window_info_applies_gtk_frame_extents_and_lists_monitors() {
-    let _guard = lock_x11();
-    let Some((conn, screen_num)) = x11_available() else {
+fn hotkey_grab_works_with_numlock_and_capslock() {
+    let Some((_guard, display)) = private_display() else {
         return;
     };
+    let (conn, screen_num) = display.connect();
+    let root = conn.setup().roots[screen_num].root;
+
+    let space = find_keycode(&conn, KEYSYM_SPACE).expect("Space keycode");
+    let super_key = find_keycode(&conn, KEYSYM_SUPER_L)
+        .or_else(|| find_keycode(&conn, KEYSYM_SUPER_R))
+        .expect("Super keycode");
+    let num_lock = find_keycode(&conn, KEYSYM_NUM_LOCK).expect("Num_Lock keycode");
+    let caps_lock = find_keycode(&conn, KEYSYM_CAPS_LOCK).expect("Caps_Lock keycode");
+    let caps_mask = modifier_mask_for_keysym(&conn, KEYSYM_CAPS_LOCK).expect("CapsLock modifier");
+    let num_mask = modifier_mask_for_keysym(&conn, KEYSYM_NUM_LOCK).expect("NumLock modifier");
+    let lock_masks = caps_mask | num_mask;
+
+    let probe = create_test_window(&conn, root, 10, 10, 200, 100, EventMask::KEY_PRESS);
+    set_active_window(&conn, root, probe);
+    thread::sleep(Duration::from_millis(50));
+    drain_events(&conn);
+
+    let initial = probe_key_state(&conn, root, probe, space);
+    if initial & caps_mask != 0 {
+        press_keycode(&conn, root, caps_lock);
+    }
+    if initial & num_mask != 0 {
+        press_keycode(&conn, root, num_lock);
+    }
+    let off = probe_key_state(&conn, root, probe, space);
+    assert_eq!(off & lock_masks, 0, "CapsLock and NumLock should start off");
+
+    let x = X11::connect_display(Some(&display.name)).expect("X11 connect");
+    let check_hotkey = |expected_locks: u16| {
+        conn.xtest_fake_input(X_TEST_KEY_PRESS, super_key, 0, root, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.xtest_fake_input(X_TEST_KEY_PRESS, space, 0, root, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.flush().unwrap();
+
+        let event = wait_hotkey_event(&x);
+        assert!(
+            x.is_hotkey(&event),
+            "Super+Space should be recognized with locks {expected_locks:#x}"
+        );
+        if let Event::KeyPress(key) = event {
+            assert_eq!(
+                u16::from(key.state) & lock_masks,
+                expected_locks & lock_masks,
+                "KeyPress state should report the active lock keys"
+            );
+        }
+
+        conn.xtest_fake_input(X_TEST_KEY_RELEASE, space, 0, root, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.xtest_fake_input(X_TEST_KEY_RELEASE, super_key, 0, root, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.flush().unwrap();
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    check_hotkey(0);
+
+    press_keycode(&conn, root, caps_lock);
+    assert_eq!(
+        probe_key_state(&conn, root, probe, space) & lock_masks,
+        caps_mask,
+        "CapsLock should be on"
+    );
+    check_hotkey(caps_mask);
+
+    press_keycode(&conn, root, num_lock);
+    assert_eq!(
+        probe_key_state(&conn, root, probe, space) & lock_masks,
+        caps_mask | num_mask,
+        "CapsLock and NumLock should both be on"
+    );
+    check_hotkey(caps_mask | num_mask);
+
+    press_keycode(&conn, root, caps_lock);
+    assert_eq!(
+        probe_key_state(&conn, root, probe, space) & lock_masks,
+        num_mask,
+        "only NumLock should be on"
+    );
+    check_hotkey(num_mask);
+
+    press_keycode(&conn, root, num_lock);
+    assert_eq!(
+        probe_key_state(&conn, root, probe, space) & lock_masks,
+        0,
+        "CapsLock and NumLock should be off again"
+    );
+    check_hotkey(0);
+
+    let _ = conn.destroy_window(probe);
+}
+
+#[test]
+fn window_info_applies_gtk_frame_extents_and_lists_monitors() {
+    let Some((_guard, display)) = private_display() else {
+        return;
+    };
+    let (conn, screen_num) = display.connect();
     let root = conn.setup().roots[screen_num].root;
     let win = create_test_window(&conn, root, 100, 120, 400, 300, EventMask::NO_EVENT);
 
@@ -286,7 +673,7 @@ fn window_info_applies_gtk_frame_extents_and_lists_monitors() {
     .unwrap();
     conn.flush().unwrap();
 
-    let x = X11::connect().expect("X11 connect");
+    let x = X11::connect_display(Some(&display.name)).expect("X11 connect");
     let info = x.window_info(win).unwrap();
     assert_eq!(info.class, "DiloTest");
 
@@ -309,10 +696,10 @@ fn window_info_applies_gtk_frame_extents_and_lists_monitors() {
 
 #[test]
 fn unicode_spanish_and_linebreaks_with_us_and_latam_layouts() {
-    let _guard = lock_x11();
-    let Some((conn, screen_num)) = x11_available() else {
+    let Some((_guard, display)) = private_display() else {
         return;
     };
+    let (conn, screen_num) = display.connect();
     let root = conn.setup().roots[screen_num].root;
     let target = create_test_window(&conn, root, 10, 10, 500, 120, EventMask::KEY_PRESS);
     set_active_window(&conn, root, target);
@@ -326,16 +713,14 @@ fn unicode_spanish_and_linebreaks_with_us_and_latam_layouts() {
     assert!(spanish_200.chars().count() >= 200);
 
     for layout in ["us", "latam"] {
-        let status = Command::new("setxkbmap")
-            .args(["-layout", layout])
-            .status()
-            .expect("setxkbmap should be installed");
-        assert!(status.success(), "setxkbmap -layout {layout} failed");
+        if !set_layout(&display.name, layout) {
+            return;
+        }
         thread::sleep(Duration::from_millis(50));
         drain_events(&conn);
 
         let before_map = snapshot_keymap(&conn);
-        let x = X11::connect().expect("X11 connect");
+        let x = X11::connect_display(Some(&display.name)).expect("X11 connect");
         {
             let input = Input::new(&x);
             let generation = Generation::default();
@@ -386,10 +771,10 @@ fn unicode_spanish_and_linebreaks_with_us_and_latam_layouts() {
 
 #[test]
 fn cancellation_stops_typing_within_100ms() {
-    let _guard = lock_x11();
-    let Some((conn, screen_num)) = x11_available() else {
+    let Some((_guard, display)) = private_display() else {
         return;
     };
+    let (conn, screen_num) = display.connect();
     let root = conn.setup().roots[screen_num].root;
     let target = create_test_window(&conn, root, 10, 10, 400, 100, EventMask::KEY_PRESS);
     set_active_window(&conn, root, target);
@@ -398,9 +783,10 @@ fn cancellation_stops_typing_within_100ms() {
     let generation = Generation::default();
     let expected = generation.current();
     let gen_clone = generation.clone();
+    let display_name = display.name.clone();
 
     let handle = thread::spawn(move || {
-        let x = X11::connect().expect("X11 connect in worker");
+        let x = X11::connect_display(Some(&display_name)).expect("X11 connect in worker");
         let input = Input::new(&x);
         input
             .type_text(&"texto ".repeat(500), &gen_clone, expected, target)
@@ -423,10 +809,10 @@ fn cancellation_stops_typing_within_100ms() {
 
 #[test]
 fn focus_change_stops_typing() {
-    let _guard = lock_x11();
-    let Some((conn, screen_num)) = x11_available() else {
+    let Some((_guard, display)) = private_display() else {
         return;
     };
+    let (conn, screen_num) = display.connect();
     let root = conn.setup().roots[screen_num].root;
     let target_a = create_test_window(&conn, root, 10, 10, 300, 100, EventMask::KEY_PRESS);
     let target_b = create_test_window(&conn, root, 320, 10, 300, 100, EventMask::KEY_PRESS);
@@ -436,9 +822,10 @@ fn focus_change_stops_typing() {
     let generation = Generation::default();
     let expected = generation.current();
     let gen_clone = generation.clone();
+    let display_name = display.name.clone();
 
     let handle = thread::spawn(move || {
-        let x = X11::connect().expect("X11 connect in worker");
+        let x = X11::connect_display(Some(&display_name)).expect("X11 connect in worker");
         let input = Input::new(&x);
         input
             .type_text(&"texto ".repeat(500), &gen_clone, expected, target_a)
@@ -452,4 +839,109 @@ fn focus_change_stops_typing() {
 
     let _ = conn.destroy_window(target_a);
     let _ = conn.destroy_window(target_b);
+}
+
+#[test]
+fn sigterm_restores_temporary_keyboard_map() {
+    let Some((_guard, display)) = private_display() else {
+        return;
+    };
+    if !set_layout(&display.name, "us") {
+        return;
+    }
+    let (conn, _screen_num) = display.connect();
+    thread::sleep(Duration::from_millis(50));
+    drain_events(&conn);
+    let before = snapshot_keymap(&conn);
+
+    let exe = std::env::current_exe().expect("test executable path");
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "sigterm_restore_helper_process",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("DISPLAY", &display.name)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("DILO_X11_SIGTERM_HELPER", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn helper test process");
+    let stdout = child.stdout.take().expect("helper stdout");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready = loop {
+        let remaining = ready_deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(line) if line.contains("DILO_READY_FOR_SIGTERM") => break true,
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+    };
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("helper process did not become ready");
+    }
+
+    let pid = child.id();
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("run kill -TERM");
+    assert!(killed.success(), "kill -TERM failed for helper {pid}");
+    let Some(status) = wait_for_exit(&mut child, Duration::from_secs(5)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("helper process did not exit after SIGTERM");
+    };
+    assert_eq!(
+        status.signal(),
+        Some(15),
+        "helper should terminate by SIGTERM, got {status:?}"
+    );
+
+    thread::sleep(Duration::from_millis(100));
+    let after = snapshot_keymap(&conn);
+    assert_eq!(after, before, "keyboard map was not restored on SIGTERM");
+}
+
+#[test]
+#[ignore]
+fn sigterm_restore_helper_process() {
+    if std::env::var_os("DILO_X11_SIGTERM_HELPER").is_none() {
+        eprintln!("helper test only runs as a child of sigterm_restores_temporary_keyboard_map");
+        return;
+    }
+    let display = std::env::var("DISPLAY").expect("DISPLAY set by parent");
+    let (conn, screen_num) = RustConnection::connect(Some(&display)).expect("helper X11 connect");
+    let root = conn.setup().roots[screen_num].root;
+    let target = create_test_window(&conn, root, 10, 10, 400, 100, EventMask::KEY_PRESS);
+    set_active_window(&conn, root, target);
+    thread::sleep(Duration::from_millis(50));
+    let x = X11::connect_display(Some(&display)).expect("helper X11");
+    let input = Input::new(&x);
+    let generation = Generation::default();
+    assert!(
+        input
+            .type_text("ñáéíóúü¿¡", &generation, 0, target)
+            .unwrap()
+    );
+    println!("DILO_READY_FOR_SIGTERM");
+    std::io::stdout().flush().expect("flush stdout");
+    loop {
+        thread::sleep(Duration::from_secs(60));
+    }
 }
