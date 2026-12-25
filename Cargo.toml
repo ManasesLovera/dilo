@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 atspi = { version = "0.30.0", features = ["tokio"] }
 base64 = "0.23.1"
+cairo-rs = { version = "0.21.2", default-features = false }
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
 earshot = "2.0.0"
 futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
@@ -21,6 +22,8 @@ tokio = { version = "1.55.0", features = ["macros", "net", "rt", "time", "sync",
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1.45"
 vosk = "0.3.1"
+x11rb = { version = "0.14.0", features = ["randr", "shape", "xfixes", "xtest", "render"] }
+xkeysym = "0.2.1"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "registry"] }
