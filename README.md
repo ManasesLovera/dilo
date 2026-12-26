@@ -465,3 +465,9 @@ Tests that need X11, D-Bus, audio models or Chrome skip with a clear message whe
 those are missing. They use private Xvfb displays, temporary directories and
 synthetic speech; see PLAN.md section 6 and section 10 for how latency, memory and
 idle CPU were measured.
+
+### Continuous integration
+
+[GitHub Actions](.github/workflows/ci.yml) runs these checks and a release build on
+Ubuntu 26.04 for every pull request and every push to `main`. The run summary of the
+Test job lists skipped and ignored tests. The live OpenRouter test never runs there.
