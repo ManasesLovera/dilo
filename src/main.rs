@@ -4,7 +4,7 @@ use std::{env, process::ExitCode};
 
 use dilo::{app, browser, command, config, desktop, ipc};
 
-const USAGE: &str = "usage: dilo <run | cmd \"<command>\" | box | native-host | install-native-host [--dir <dir>] | install-autostart [--dir <dir>] | remove-autostart [--dir <dir>] | install>";
+const USAGE: &str = "usage: dilo <run | cmd \"<command>\" | box | native-host | install-native-host [--dir <dir>] | install-autostart [--dir <dir>] | remove-autostart [--dir <dir>] | install-gnome-extension [--dir <dir>] [--from <dir>] | install>";
 
 /// Exit status for wrong usage or an unknown command.
 const BAD_INPUT: u8 = 2;
@@ -75,6 +75,9 @@ fn main() -> ExitCode {
         ["install-native-host", args @ ..] => browser::install_native_host(&owned(args)),
         ["install-autostart", args @ ..] => desktop::install_autostart_command(&owned(args)),
         ["remove-autostart", args @ ..] => desktop::remove_autostart_command(&owned(args)),
+        ["install-gnome-extension", args @ ..] => {
+            desktop::install_gnome_extension_command(&owned(args))
+        }
         ["install", args @ ..] => desktop::install_command(&owned(args)),
         _ => {
             eprintln!("{USAGE}");

@@ -26,6 +26,8 @@ tracing = "0.1.45"
 vosk = "0.3.1"
 x11rb = { version = "0.14.0", features = ["randr", "shape", "xfixes", "xtest", "render"] }
 xkeysym = "0.2.1"
+# The version that atspi uses, on the same runtime.
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "registry"] }
