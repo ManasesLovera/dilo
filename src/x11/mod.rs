@@ -15,6 +15,7 @@ use x11rb::{
 
 use crate::labels::Rect;
 
+pub(crate) mod backend;
 pub mod input;
 pub mod overlay;
 pub mod widget;

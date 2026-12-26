@@ -245,6 +245,7 @@ dilo/
 │   ├── core.rs           event loop, states, cancellation
 │   ├── command.rs        fixed command list and parser, pure functions
 │   ├── numbers.rs        Spanish and English numbers to integers
+│   ├── backend.rs        desktop interface, session detection
 │   ├── config.rs         TOML settings and app aliases
 │   ├── metrics.rs        per-step timing, no content
 │   ├── audio.rs          capture, device switching, bounded queue
@@ -259,6 +260,7 @@ dilo/
 │   │   └── grid.rs       numbered zoom grid
 │   ├── x11/
 │   │   ├── mod.rs        connection, active window, hotkey
+│   │   ├── backend.rs    desktop interface on X11: event loop, typed box
 │   │   ├── overlay.rs    transparent click-through window
 │   │   └── input.rs      mouse, keys, Unicode typing
 │   ├── browser.rs        socket protocol and native messaging relay

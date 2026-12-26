@@ -317,6 +317,7 @@ fn run_private() {
     let mut dilo_cmd = Command::new(env!("CARGO_BIN_EXE_dilo"));
     dilo_cmd
         .arg("run")
+        .env("XDG_SESSION_TYPE", "x11")
         .env("DISPLAY", &display)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_CONFIG_HOME", &config)
@@ -504,6 +505,7 @@ fn run_no_microphone() {
     let mut dilo_cmd = Command::new(env!("CARGO_BIN_EXE_dilo"));
     dilo_cmd
         .arg("run")
+        .env("XDG_SESSION_TYPE", "x11")
         .env("DISPLAY", &display)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_CONFIG_HOME", &config)

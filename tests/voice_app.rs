@@ -815,6 +815,7 @@ fn run_private() {
         let mut command = Command::new(exe);
         command
             .arg("run")
+            .env("XDG_SESSION_TYPE", "x11")
             .env("DISPLAY", &display.name)
             .env("TMPDIR", &runtime_dir)
             .env("XDG_RUNTIME_DIR", &runtime_dir)

@@ -689,6 +689,7 @@ fn spawn_dilo(display: &str, runtime: &Path, config_home: &Path, stderr: &Path) 
     let mut command = Command::new(env!("CARGO_BIN_EXE_dilo"));
     command
         .arg("run")
+        .env("XDG_SESSION_TYPE", "x11")
         .env("DISPLAY", display)
         .env("TMPDIR", runtime)
         .env("XDG_RUNTIME_DIR", runtime)

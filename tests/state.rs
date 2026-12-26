@@ -6,8 +6,8 @@ use dilo::{
     core::{Core, Generation, State},
     labels::{Label, Rect, Target, grid},
     messages::{
-        Action, ActiveWindowInfo, Audio, Event, Input, IoEvent, IoRequest, Notice, Outcome,
-        Rejection, SpeechTimes, Spoken, SttEvent, SttRequest, X11Event, X11Request,
+        Action, ActiveWindowInfo, Audio, DesktopEvent, DesktopRequest, Event, Input, IoEvent,
+        IoRequest, Notice, Outcome, Rejection, SpeechTimes, Spoken, SttEvent, SttRequest,
     },
     metrics::CommandId,
     widget::WidgetStatus,
@@ -44,7 +44,7 @@ impl Rig {
     }
 
     fn hotkey(&mut self) -> Vec<Action> {
-        self.send(Event::X11(X11Event::Hotkey))
+        self.send(Event::Desktop(DesktopEvent::Hotkey))
     }
 
     /// A phrase whose speech started at `generation`.
@@ -154,7 +154,7 @@ fn inputs(actions: &[Action]) -> Vec<Input> {
     actions
         .iter()
         .filter_map(|action| match action {
-            Action::X11(X11Request::Perform { input, .. }) => Some(input.clone()),
+            Action::Desktop(DesktopRequest::Perform { input, .. }) => Some(input.clone()),
             _ => None,
         })
         .collect()
@@ -163,7 +163,7 @@ fn inputs(actions: &[Action]) -> Vec<Input> {
 fn shows_labels(actions: &[Action]) -> bool {
     actions
         .iter()
-        .any(|a| matches!(a, Action::X11(X11Request::ShowLabels { .. })))
+        .any(|a| matches!(a, Action::Desktop(DesktopRequest::ShowLabels { .. })))
 }
 
 fn rejection(actions: &[Action]) -> Option<Rejection> {
@@ -197,10 +197,10 @@ fn labels_then_click() {
     assert_eq!(inputs(&actions), [Input::Click { x: 25, y: 40 }]);
     let hide = actions
         .iter()
-        .position(|a| *a == Action::X11(X11Request::HideLabels));
+        .position(|a| *a == Action::Desktop(DesktopRequest::HideLabels));
     let click = actions
         .iter()
-        .position(|a| matches!(a, Action::X11(X11Request::Perform { .. })));
+        .position(|a| matches!(a, Action::Desktop(DesktopRequest::Perform { .. })));
     assert!(hide < click);
     // The labels are gone.
     assert_eq!(
@@ -310,7 +310,10 @@ fn a_late_tick_cannot_extend_listening() {
 fn timeout_hides_labels_and_drops_a_late_scan() {
     let mut rig = Rig::new();
     rig.show(&[label(7, Target::Point)]);
-    assert!(rig.wait(10).contains(&Action::X11(X11Request::HideLabels)));
+    assert!(
+        rig.wait(10)
+            .contains(&Action::Desktop(DesktopRequest::HideLabels))
+    );
 
     rig.wake();
     let (generation, scan) = scan_of(&rig.say("etiquetas"));
@@ -339,7 +342,7 @@ fn stop_cancels_from_every_state() {
             assert_eq!(rig.core.state(), State::Idle);
             assert_eq!(rig.core.deadline(), None);
             assert!(!rig.generation.is_current(before));
-            assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+            assert!(actions.contains(&Action::Desktop(DesktopRequest::HideLabels)));
             assert!(actions.contains(&Action::Io(IoRequest::Cancel)));
         }
     }
@@ -385,7 +388,7 @@ fn stale_work_is_discarded() {
     assert!(inputs(&actions).is_empty());
     // A tab request bounced back by the X11 thread settles its waiting client.
     let id = CommandId::next();
-    let actions = rig.send(Event::X11(X11Event::UseHerdr {
+    let actions = rig.send(Event::Desktop(DesktopEvent::UseHerdr {
         id,
         generation: old_generation,
         tab: Tab::Next,
@@ -420,7 +423,7 @@ fn a_window_change_or_another_command_drops_labels() {
     let labels = [label(7, Target::Point)];
     let mut rig = Rig::new();
     rig.show(&labels);
-    rig.send(Event::X11(X11Event::WindowChanged));
+    rig.send(Event::Desktop(DesktopEvent::WindowChanged));
     assert_eq!(
         rejection(&rig.say("clic siete")),
         Some(Rejection::UnknownLabel)
@@ -520,7 +523,10 @@ fn labels_shown_while_idle_expire() {
 
     let (generation, scan) = scan_of(&rig.typed("etiquetas"));
     rig.scanned(generation, scan, &labels);
-    assert!(rig.wait(10).contains(&Action::X11(X11Request::HideLabels)));
+    assert!(
+        rig.wait(10)
+            .contains(&Action::Desktop(DesktopRequest::HideLabels))
+    );
     assert_eq!(rig.core.deadline(), None);
     assert_eq!(
         rejection(&rig.typed("clic 7")),
@@ -630,7 +636,7 @@ fn the_language_that_showed_the_labels_settles_numbers() {
 }
 
 fn window(class: &str, geometry: Rect) -> Event {
-    Event::X11(X11Event::ActiveWindow(ActiveWindowInfo {
+    Event::Desktop(DesktopEvent::ActiveWindow(ActiveWindowInfo {
         pid: 42,
         class: class.into(),
         geometry,
@@ -640,7 +646,7 @@ fn window(class: &str, geometry: Rect) -> Event {
 
 fn shown_labels(actions: &[Action]) -> Option<(&[Label], Option<Notice>)> {
     actions.iter().find_map(|action| match action {
-        Action::X11(X11Request::ShowLabels { labels, notice, .. }) => {
+        Action::Desktop(DesktopRequest::ShowLabels { labels, notice, .. }) => {
             Some((labels.as_slice(), *notice))
         }
         _ => None,
@@ -711,13 +717,16 @@ fn terminals_get_a_notice_instead_of_a_grid() {
         Some(Rejection::UnknownLabel)
     );
     // The notice is hidden when the idle timeout expires.
-    assert!(rig.wait(10).contains(&Action::X11(X11Request::HideLabels)));
+    assert!(
+        rig.wait(10)
+            .contains(&Action::Desktop(DesktopRequest::HideLabels))
+    );
 }
 
 #[test]
 fn typed_box_activates_listening_and_cancelling_stops_everything() {
     let mut rig = Rig::new();
-    let opened = rig.send(Event::X11(X11Event::TypedBox { open: true }));
+    let opened = rig.send(Event::Desktop(DesktopEvent::TypedBox { open: true }));
     assert_eq!(rig.core.state(), State::Listening);
     assert!(
         opened
@@ -725,15 +734,15 @@ fn typed_box_activates_listening_and_cancelling_stops_everything() {
             .any(|action| matches!(action, Action::Io(IoRequest::Status(State::Listening))))
     );
     let before = rig.generation.current();
-    let closed = rig.send(Event::X11(X11Event::TypedBox { open: false }));
+    let closed = rig.send(Event::Desktop(DesktopEvent::TypedBox { open: false }));
     assert_eq!(rig.core.state(), State::Idle);
     assert_ne!(rig.generation.current(), before);
-    assert!(closed.contains(&Action::X11(X11Request::HideLabels)));
+    assert!(closed.contains(&Action::Desktop(DesktopRequest::HideLabels)));
     assert!(closed.contains(&Action::Io(IoRequest::Cancel)));
     // Opening from Dictating also cancels it first.
     rig.typed("dictado");
     assert_eq!(rig.core.state(), State::Dictating);
-    rig.send(Event::X11(X11Event::TypedBox { open: true }));
+    rig.send(Event::Desktop(DesktopEvent::TypedBox { open: true }));
     assert_eq!(rig.core.state(), State::Listening);
 }
 
@@ -747,7 +756,7 @@ fn open_box_request_activates_listening_like_the_box_hotkey_did() {
     assert!(
         actions
             .iter()
-            .any(|action| matches!(action, Action::X11(X11Request::OpenBox { .. })))
+            .any(|action| matches!(action, Action::Desktop(DesktopRequest::OpenBox { .. })))
     );
     assert!(actions.contains(&Action::Stt(SttRequest::SetState(State::Listening))));
     // From Dictating it cancels first.
@@ -757,7 +766,7 @@ fn open_box_request_activates_listening_like_the_box_hotkey_did() {
     let actions = rig.send(Event::Io(IoEvent::OpenBox {
         id: CommandId::next(),
     }));
-    assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+    assert!(actions.contains(&Action::Desktop(DesktopRequest::HideLabels)));
     assert_eq!(rig.core.state(), State::Listening);
 }
 
@@ -828,13 +837,13 @@ fn superseded_scans_and_dropped_scans_settle_their_commands() {
     let second_id = parsed_id(&second, "labels");
 
     // A window change drops the waiting scan too.
-    let dropped = rig.send(Event::X11(X11Event::WindowChanged));
+    let dropped = rig.send(Event::Desktop(DesktopEvent::WindowChanged));
     assert!(cancelled(&dropped, second_id));
 
     // Cancelling the typed box drops a waiting scan.
     let third = rig.typed("etiquetas");
     let third_id = parsed_id(&third, "labels");
-    let closed = rig.send(Event::X11(X11Event::TypedBox { open: false }));
+    let closed = rig.send(Event::Desktop(DesktopEvent::TypedBox { open: false }));
     assert!(cancelled(&closed, third_id));
 
     // A later scan answer for a superseded request is ignored, and the latest
@@ -909,7 +918,7 @@ fn herdr_requests_forward_and_uncertainty_shows_a_notice() {
     let mut rig = Rig::new();
     let id = CommandId::next();
     let generation = rig.generation.current();
-    let actions = rig.send(Event::X11(X11Event::UseHerdr {
+    let actions = rig.send(Event::Desktop(DesktopEvent::UseHerdr {
         id,
         generation,
         tab: Tab::Close,
@@ -923,7 +932,7 @@ fn herdr_requests_forward_and_uncertainty_shows_a_notice() {
         })] if got == id && got_generation == generation
     ));
 
-    let actions = rig.send(Event::X11(X11Event::Notice {
+    let actions = rig.send(Event::Desktop(DesktopEvent::Notice {
         id: CommandId::next(),
         generation,
         notice: Notice::HerdrUncertain,
@@ -973,7 +982,7 @@ fn herdr_results_settle_or_show_a_notice_and_stale_results_cancel() {
     );
     let notice_id = CommandId::next();
     assert_eq!(
-        rig.send(Event::X11(X11Event::Notice {
+        rig.send(Event::Desktop(DesktopEvent::Notice {
             id: notice_id,
             generation: generation + 1,
             notice: Notice::HerdrFailed,
@@ -991,7 +1000,7 @@ fn hotkey_cancel_settles_a_herdr_action_that_returns_late() {
     rig.wake();
     let id = CommandId::next();
     let generation = rig.generation.current();
-    let actions = rig.send(Event::X11(X11Event::UseHerdr {
+    let actions = rig.send(Event::Desktop(DesktopEvent::UseHerdr {
         id,
         generation,
         tab: Tab::Close,
@@ -1020,7 +1029,7 @@ fn hotkey_cancel_settles_a_herdr_action_that_returns_late() {
     );
     let other = CommandId::next();
     assert_eq!(
-        rig.send(Event::X11(X11Event::UseHerdr {
+        rig.send(Event::Desktop(DesktopEvent::UseHerdr {
             id: other,
             generation,
             tab: Tab::Next,
@@ -1246,7 +1255,7 @@ fn floating_logo_status_tracks_commands_dictation_and_stop() {
     rig.scanned(generation, scan, &[label(1, Target::Point)]);
     assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
     let now = rig.now;
-    rig.send(Event::X11(X11Event::Done {
+    rig.send(Event::Desktop(DesktopEvent::Done {
         id: command_id,
         at: now,
     }));
@@ -1271,13 +1280,13 @@ fn floating_logo_status_tracks_commands_dictation_and_stop() {
     let done = actions
         .iter()
         .find_map(|action| match action {
-            Action::X11(X11Request::Perform { id, .. }) => Some(*id),
+            Action::Desktop(DesktopRequest::Perform { id, .. }) => Some(*id),
             _ => None,
         })
         .expect("typing perform id");
     assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
     let now = rig.now;
-    rig.send(Event::X11(X11Event::Done { id: done, at: now }));
+    rig.send(Event::Desktop(DesktopEvent::Done { id: done, at: now }));
     assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
 
     let actions = rig.say("dictado");
@@ -1289,14 +1298,14 @@ fn floating_logo_status_tracks_commands_dictation_and_stop() {
     let generation = rig.generation.current();
     rig.audio(generation);
     assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
-    let actions = rig.send(Event::X11(X11Event::Stop));
-    assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+    let actions = rig.send(Event::Desktop(DesktopEvent::Stop));
+    assert!(actions.contains(&Action::Desktop(DesktopRequest::HideLabels)));
     assert!(actions.contains(&Action::Io(IoRequest::Cancel)));
     assert_eq!(rig.core.state(), State::Idle);
     assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
 
-    let actions = rig.send(Event::X11(X11Event::Stop));
-    assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+    let actions = rig.send(Event::Desktop(DesktopEvent::Stop));
+    assert!(actions.contains(&Action::Desktop(DesktopRequest::HideLabels)));
     assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
 }
 
@@ -1306,7 +1315,7 @@ fn window_change_during_a_scan_clears_working_in_idle_and_listening() {
     let actions = rig.typed("etiquetas");
     let (generation, scan) = scan_of(&actions);
     assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
-    let actions = rig.send(Event::X11(X11Event::WindowChanged));
+    let actions = rig.send(Event::Desktop(DesktopEvent::WindowChanged));
     assert!(actions.iter().any(|action| matches!(
         action,
         Action::Cancelled {
@@ -1327,7 +1336,7 @@ fn window_change_during_a_scan_clears_working_in_idle_and_listening() {
     let actions = rig.say("etiquetas");
     let (generation, scan) = scan_of(&actions);
     assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
-    rig.send(Event::X11(X11Event::WindowChanged));
+    rig.send(Event::Desktop(DesktopEvent::WindowChanged));
     assert_eq!(rig.core.state(), State::Listening);
     assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
     assert!(!rig.core.is_working());
@@ -1380,7 +1389,7 @@ fn late_done_from_an_old_command_does_not_clear_a_newer_working_state() {
     assert_ne!(old_id, new_id);
     assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
     let now = rig.now;
-    rig.send(Event::X11(X11Event::Done {
+    rig.send(Event::Desktop(DesktopEvent::Done {
         id: old_id,
         at: now,
     }));
@@ -1390,10 +1399,31 @@ fn late_done_from_an_old_command_does_not_clear_a_newer_working_state() {
         "old Done must not clear the newer command"
     );
     let now = rig.now;
-    rig.send(Event::X11(X11Event::Done {
+    rig.send(Event::Desktop(DesktopEvent::Done {
         id: new_id,
         at: now,
     }));
     assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
     assert!(!rig.core.is_working());
+}
+
+#[test]
+fn input_carries_the_window_the_core_had_seen() {
+    let mut rig = Rig::new();
+    let target = |actions: &[Action]| {
+        actions.iter().find_map(|action| match action {
+            Action::Desktop(DesktopRequest::Perform { window, .. }) => Some(*window),
+            _ => None,
+        })
+    };
+    assert_eq!(target(&rig.typed("enter")), Some(None));
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+    };
+    rig.send(window("Editor", area));
+    assert_eq!(target(&rig.typed("enter")), Some(Some(42)));
+    assert_eq!(target(&rig.typed("escribe hola")), Some(Some(42)));
 }

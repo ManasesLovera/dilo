@@ -24,7 +24,11 @@ measured results and the exact UNVERIFIED list are in section 10 of
 
 ## Requirements and setup
 
-These steps target Ubuntu 26.04 with Xfce on X11. GNOME and Wayland are not supported.
+These steps target Ubuntu 26.04 with Xfce on X11. GNOME and Wayland are not supported
+yet: `dilo run` reads `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` and stops with a clear
+message there. The planned GNOME support is described in
+[docs/gnome-dbus.md](docs/gnome-dbus.md). To use a nested X server from a Wayland
+session, set `XDG_SESSION_TYPE=x11`.
 
 ### Setup: packages
 

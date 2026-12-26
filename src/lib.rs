@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod audio;
+pub mod backend;
 pub mod browser;
 pub mod command;
 pub mod config;

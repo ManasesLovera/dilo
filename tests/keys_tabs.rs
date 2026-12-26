@@ -912,6 +912,7 @@ fn run_private() {
     let mut run_cmd = Command::new(exe);
     run_cmd
         .arg("run")
+        .env("XDG_SESSION_TYPE", "x11")
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file));
     dilo_env(&mut run_cmd);

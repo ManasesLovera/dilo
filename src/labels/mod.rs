@@ -7,7 +7,7 @@ use ::atspi::{ObjectRefOwned, Role, State, StateSet};
 pub mod atspi;
 pub mod grid;
 
-/// A rectangle in X11 root window pixels.
+/// A rectangle in desktop coordinates: root window pixels on X11.
 ///
 /// Producers convert to these coordinates (window coordinates plus the window origin).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -51,7 +51,7 @@ impl Rect {
 /// What `click <number>` does with a label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// Click the center of the rectangle through XTEST.
+    /// Click the center of the rectangle with synthetic pointer input.
     Point,
     /// Show a finer grid inside the rectangle. `level` is the level to show next.
     Zoom { level: u8 },
@@ -123,7 +123,7 @@ pub fn visible_and_enabled(role: Role, states: &StateSet) -> bool {
         && states.contains(State::Sensitive)
 }
 
-/// Convert AT-SPI window coordinates to X11 root coordinates using the supplied origin.
+/// Convert AT-SPI window coordinates to desktop coordinates using the supplied origin.
 ///
 /// No screen-coordinate AT-SPI query is involved in this conversion.
 pub fn window_to_root(rect: Rect, window_origin: (i32, i32)) -> Rect {

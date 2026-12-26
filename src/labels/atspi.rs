@@ -43,12 +43,12 @@ type EventStream = Pin<Box<dyn Stream<Item = EventResult> + Send>>;
 type Shared = Arc<Mutex<SharedState>>;
 type Revision = (u64, u64);
 
-/// Plain active-window data supplied by the X11 module.
+/// Plain active-window data supplied by the desktop backend.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActiveWindow {
     pub pid: u32,
     pub class: String,
-    /// X11 root coordinates and dimensions of the active window.
+    /// Desktop coordinates and dimensions of the active window.
     pub geometry: Rect,
 }
 
