@@ -24,10 +24,9 @@ measured results and the exact UNVERIFIED list are in section 10 of
 
 ## Requirements and setup
 
-These steps target Ubuntu 26.04 with Xfce on X11. GNOME and Wayland are not supported
-yet: `dilo run` reads `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` and stops with a clear
-message there. The planned GNOME support is described in
-[docs/gnome-dbus.md](docs/gnome-dbus.md). To use a nested X server from a Wayland
+These steps target Ubuntu 26.04 with Xfce on X11 or GNOME 50 on Wayland. On GNOME, skip
+the Xfce packages and login and follow "Setup: GNOME on Wayland" below. On other Wayland
+desktops `dilo run` stops with a clear message. To use a nested X server from a Wayland
 session, set `XDG_SESSION_TYPE=x11`.
 
 ### Setup: packages
@@ -77,6 +76,35 @@ installed. Dilo's X11 overlay, global hotkey and XTEST input need an X11 session
 
 The real Xfce login, both monitors, sound and the status icon area are UNVERIFIED on
 this laptop; see the first live test checklist below.
+
+### Setup: GNOME on Wayland
+
+On GNOME 50, Dilo works through a GNOME Shell extension; the two talk over the session
+D-Bus as described in [docs/gnome-dbus.md](docs/gnome-dbus.md). `dilo run` chooses this
+mode from `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` and then needs no X server. Real
+use on GNOME is still UNVERIFIED.
+
+The extension accepts only the program that `dilo install` puts in `~/.local/bin/dilo`,
+so run that first. Then copy the extension:
+
+```bash
+~/.local/bin/dilo install-gnome-extension
+```
+
+It writes to `~/.local/share/gnome-shell/extensions/dilo@manaseslovera.com/` and compiles
+the settings schema with `glib-compile-schemas` (package `libglib2.0-bin`). It takes the
+files from the `gnome-extension/` directory of the sources that Dilo was built from;
+`--from <directory>` names another copy and `--dir <directory>` another extensions
+directory. It does not enable the extension or change a setting. Save your work, log out
+and back in, and then run:
+
+```bash
+gnome-extensions enable dilo@manaseslovera.com
+~/.local/bin/dilo run
+```
+
+If the extension stops, for example while the screen is locked, Dilo cancels what it was
+doing, says so in the terminal and connects again when the extension is back.
 
 ### Setup: accessibility
 
@@ -151,17 +179,18 @@ shows `Dictation needs OPENROUTER_API_KEY; local commands still work`. The defau
 daily cap is $0.05; the key is never printed, logged or stored by Dilo. To use a
 different environment file, start Dilo from a shell that has the key.
 
-### Setup: autostart in Xfce (optional)
+### Setup: autostart (optional)
 
-After installing and checking the first live test, you can start Dilo when Xfce logs
-in. Dilo does not enable this itself:
+After installing and checking the first live test, you can start Dilo when Xfce or
+GNOME logs in. Dilo does not enable this itself. On GNOME, use the installed
+`~/.local/bin/dilo` for this, because the entry starts the program that wrote it:
 
 ```bash
-dilo install-autostart   # writes ~/.config/autostart/dilo.desktop, OnlyShowIn=XFCE;
+dilo install-autostart   # writes ~/.config/autostart/dilo.desktop
 dilo remove-autostart    # removes that entry; running it again is harmless
 ```
 
-The entry has `OnlyShowIn=XFCE;`, so GNOME and other desktops do not start it. When
+The entry has `OnlyShowIn=XFCE;GNOME;`, so other desktops do not start it. When
 Dilo starts, it waits for microphone capture and for the status area
 (StatusNotifierWatcher and its host) if they are not ready yet, instead of failing.
 `dilo install-autostart --dir <directory>` and `dilo remove-autostart --dir
@@ -393,10 +422,12 @@ UNVERIFIED. The approval for up to $0.05 of live testing remains unspent.
 
 ## Known limits
 
-- Xfce on X11 only; GNOME/Wayland is unsupported. The real Xfce session, dual
-  monitors, audio routing and status icon area are UNVERIFIED. Real Xfce rendering of
-  the floating logo and its repositioning on two physical monitors are UNVERIFIED; it
-  was tested on a private Xvfb with xfwm4 and no compositor.
+- Xfce on X11 and GNOME 50 on Wayland only. GNOME support is UNVERIFIED. On GNOME, apps
+  in a sandbox (Flatpak) can hide their process ID and then use the grid.
+- The real Xfce session, dual monitors, audio routing and status icon area are
+  UNVERIFIED. Real Xfce rendering of the floating logo and its repositioning on two
+  physical monitors are UNVERIFIED; it was tested on a private Xvfb with xfwm4 and no
+  compositor.
 - Synthetic speech measures speed, not accuracy with your voice. Wake-word
   near-homophones can trigger falsely; real voice accuracy is UNVERIFIED.
 - A single command mixing Spanish and English is not reliably supported.

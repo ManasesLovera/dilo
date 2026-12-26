@@ -33,7 +33,7 @@ use atspi::{
 };
 use futures_util::{Stream, StreamExt, stream::FuturesUnordered};
 
-use super::{Element, Label, Rect, clickable_roles, make_labels};
+use super::{Element, Label, Rect, Surface, clickable_roles, make_labels};
 
 /// The hard deadline for one cold scan, including application discovery.
 pub const SCAN_TIMEOUT: Duration = Duration::from_millis(120);
@@ -44,12 +44,40 @@ type Shared = Arc<Mutex<SharedState>>;
 type Revision = (u64, u64);
 
 /// Plain active-window data supplied by the desktop backend.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveWindow {
     pub pid: u32,
     pub class: String,
     /// Desktop coordinates and dimensions of the active window.
     pub geometry: Rect,
+    /// How the application's coordinates map to the desktop. `None` if they start at
+    /// `geometry` and have the same scale, as on X11.
+    pub surface: Option<Surface>,
+}
+
+/// A surface and the desktop position of the application's (0, 0).
+#[derive(Clone, Copy)]
+struct Placement {
+    surface: Surface,
+    origin: (i32, i32),
+}
+
+fn placed_labels(
+    window: Rect,
+    placement: Option<Placement>,
+    mut elements: Vec<Element>,
+) -> Vec<Label> {
+    if let Some(Placement { surface, origin }) = placement {
+        for element in &mut elements {
+            let rect = surface.to_desktop(origin, element.rect);
+            element.rect = Rect {
+                x: rect.x.saturating_sub(window.x),
+                y: rect.y.saturating_sub(window.y),
+                ..rect
+            };
+        }
+    }
+    make_labels(window, elements)
 }
 
 /// Whether a result came from the event-maintained cache or a new bulk query.
@@ -83,6 +111,8 @@ enum Dirty {
 struct WindowCache {
     window: ActiveWindow,
     application: ObjectRefOwned,
+    placement: Option<Placement>,
+    /// In the application's coordinates.
     elements: Vec<Element>,
     dirty: Dirty,
 }
@@ -247,7 +277,11 @@ impl AtspiScanner {
             match shared.cache.as_ref() {
                 Some(cache) if cache.dirty == Dirty::Clean => {
                     return ScanResult {
-                        labels: make_labels(window.geometry, cache.elements.clone()),
+                        labels: placed_labels(
+                            window.geometry,
+                            cache.placement,
+                            cache.elements.clone(),
+                        ),
                         source: ScanSource::Warm,
                         timed_out: false,
                         elapsed: started.elapsed(),
@@ -256,7 +290,12 @@ impl AtspiScanner {
                 }
                 Some(cache) if cache.dirty == Dirty::Bounds && !cache.elements.is_empty() => {
                     let revision = shared.revision(&cache.application);
-                    Some((cache.elements.clone(), cache.application.clone(), revision))
+                    Some((
+                        cache.elements.clone(),
+                        cache.application.clone(),
+                        cache.placement,
+                        revision,
+                    ))
                 }
                 _ => None,
             }
@@ -289,7 +328,7 @@ impl AtspiScanner {
             }
         };
 
-        let labels = make_labels(window.geometry, cache.elements.clone());
+        let labels = placed_labels(window.geometry, cache.placement, cache.elements.clone());
         let changed = lock(&self.shared).revision(&cache.application) != revision;
         lock(&self.shared).cache = Some(WindowCache {
             dirty: if timed_out || changed {
@@ -311,7 +350,12 @@ impl AtspiScanner {
     async fn refresh_bounds(
         &self,
         window: ActiveWindow,
-        (elements, application, revision): (Vec<Element>, ObjectRefOwned, Revision),
+        (elements, application, placement, revision): (
+            Vec<Element>,
+            ObjectRefOwned,
+            Option<Placement>,
+            Revision,
+        ),
         deadline: tokio::time::Instant,
         started: Instant,
     ) -> ScanResult {
@@ -346,7 +390,7 @@ impl AtspiScanner {
                 }
             }
         }
-        let labels = make_labels(window.geometry, refreshed.clone());
+        let labels = placed_labels(window.geometry, placement, refreshed.clone());
         let mut shared = lock(&self.shared);
         let changed = shared.revision(&application) != revision;
         if let Some(cache) = shared.cache.as_mut()
@@ -370,11 +414,33 @@ impl AtspiScanner {
         window: &ActiveWindow,
         deadline: tokio::time::Instant,
     ) -> Result<(WindowCache, bool, Revision), ScanFailure> {
+        if window.pid == 0 {
+            return Err(ScanFailure::message("the active window has no PID"));
+        }
         let application = within(deadline, self.application_for_pid(window.pid)).await??;
         let revision = lock(&self.shared).revision(&application);
         let items = within(deadline, self.bulk_items(&application)).await??;
         let accessible_window = select_active_window(&application, &items)
             .ok_or_else(|| ScanFailure::message("no unambiguous active accessible window"))?;
+        let placement = match window.surface {
+            Some(surface) => {
+                let extents = window_extents(self.connection.connection(), &accessible_window);
+                let (_, _, width, height) = within(deadline, extents).await??;
+                let origin = match surface.origin(window.geometry, width, height) {
+                    Some(origin) => origin,
+                    // With several windows, a size that does not fit means that this
+                    // may be another window than the one the desktop reported.
+                    None if top_level_windows(&application, &items).len() > 1 => {
+                        return Err(ScanFailure::message(
+                            "the accessible window does not match the active window",
+                        ));
+                    }
+                    None => (window.geometry.x, window.geometry.y),
+                };
+                Some(Placement { surface, origin })
+            }
+            None => None,
+        };
         let candidates = self
             .discover_candidates(&application, &accessible_window, &items, deadline)
             .await?;
@@ -394,6 +460,7 @@ impl AtspiScanner {
                 let cache = WindowCache {
                     window: window.clone(),
                     application,
+                    placement,
                     elements,
                     dirty: Dirty::Clean,
                 };
@@ -405,6 +472,7 @@ impl AtspiScanner {
                     let cache = WindowCache {
                         window: window.clone(),
                         application,
+                        placement,
                         elements,
                         dirty: Dirty::Full,
                     };
@@ -759,6 +827,18 @@ async fn query_element(
     })
 }
 
+async fn window_extents(
+    connection: &zbus::Connection,
+    object: &ObjectRefOwned,
+) -> Result<(i32, i32, i32, i32), AtspiError> {
+    let component = ComponentProxy::builder(connection)
+        .destination(object.name().ok_or(AtspiError::MissingName)?.clone())?
+        .path(object.path().clone())?
+        .build()
+        .await?;
+    Ok(component.get_extents(CoordType::Window).await?)
+}
+
 async fn refresh_element_bounds(
     connection: &zbus::Connection,
     mut element: Element,
@@ -793,11 +873,11 @@ fn legacy_item(item: LegacyCacheItem) -> CacheItem {
     }
 }
 
-fn select_active_window(
+fn top_level_windows<'a>(
     application: &ObjectRefOwned,
-    items: &HashMap<ObjectRefOwned, CacheItem>,
-) -> Option<ObjectRefOwned> {
-    let mut windows = items
+    items: &'a HashMap<ObjectRefOwned, CacheItem>,
+) -> Vec<&'a CacheItem> {
+    items
         .values()
         .filter(|item| {
             matches!(
@@ -805,7 +885,14 @@ fn select_active_window(
                 Role::Frame | Role::Window | Role::Dialog | Role::Alert
             ) && &item.parent == application
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn select_active_window(
+    application: &ObjectRefOwned,
+    items: &HashMap<ObjectRefOwned, CacheItem>,
+) -> Option<ObjectRefOwned> {
+    let mut windows = top_level_windows(application, items);
     windows.sort_by_key(|item| item.object.path_as_str());
     let mut active = windows
         .iter()
@@ -918,5 +1005,49 @@ mod tests {
             .insert(application.name_as_str().unwrap().to_owned(), 4);
         assert_eq!(shared.revision(&application), (4, 0));
         assert_eq!(shared.revision(&other), (0, 0));
+    }
+
+    #[test]
+    fn labels_of_a_scaled_surface_are_clipped_to_the_visible_window() {
+        let element = |path: &'static str, x: i32| Element {
+            id: reference(path),
+            role: Role::Button,
+            states: required_states(),
+            rect: Rect {
+                x,
+                y: 20,
+                width: 40,
+                height: 10,
+            },
+        };
+        let window = Rect {
+            x: 120,
+            y: 110,
+            width: 200,
+            height: 100,
+        };
+        let surface = Surface {
+            buffer: Rect {
+                x: 100,
+                y: 100,
+                width: 240,
+                height: 140,
+            },
+            scale: 2.0,
+        };
+        let placement = Placement {
+            surface,
+            origin: surface.origin(window, 120, 70).unwrap(),
+        };
+        let elements = vec![element("/shadow", 5), element("/inside", 60)];
+        let labels = placed_labels(window, Some(placement), elements);
+        let rects: Vec<Rect> = labels.iter().map(|label| label.rect).collect();
+        let expected = |x, width| Rect {
+            x,
+            y: 140,
+            width,
+            height: 20,
+        };
+        assert_eq!(rects, [expected(120, 70), expected(220, 80)]);
     }
 }

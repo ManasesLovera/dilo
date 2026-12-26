@@ -1128,6 +1128,7 @@ fn io_thread(
                                                 pid: window.pid,
                                                 class: window.class,
                                                 geometry: window.geometry,
+                                                surface: window.surface,
                                             };
                                             let mut guard = scanner.lock().await;
                                             guard.scan(active).await.labels

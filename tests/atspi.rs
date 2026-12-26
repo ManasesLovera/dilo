@@ -284,6 +284,7 @@ fn active_window(pid: u32) -> ActiveWindow {
             width: 800,
             height: 600,
         },
+        surface: None,
     }
 }
 

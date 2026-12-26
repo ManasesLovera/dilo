@@ -40,7 +40,8 @@ floating_logo_scale = 2
 # sideboard = "/opt/sideboard/sideboard"
 # agentes = ["ptyxis", "--", "herdr"]
 
-# Per-application keys, by lowercase window class, or "default" for all apps.
+# Per-application keys, by lowercase window class, or "default" for all apps. On GNOME
+# the class is the Wayland app ID, for example "org.gnome.ptyxis".
 # A terminal class without an entry starts with Ctrl+W delete-word and
 # Ctrl+Shift+W close-tab.
 [keys."ptyxis"]

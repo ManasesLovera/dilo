@@ -500,6 +500,7 @@ dependencies = [
  "vosk",
  "x11rb",
  "xkeysym",
+ "zbus 5.19.0",
 ]
 
 [[package]]

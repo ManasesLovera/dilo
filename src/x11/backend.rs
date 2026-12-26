@@ -193,6 +193,7 @@ fn window_context(x: &X11) -> (ActiveWindowInfo, Window) {
                 class: info.class,
                 geometry: info.geometry,
                 window: u64::from(id),
+                surface: None,
             },
             id,
         );
@@ -215,6 +216,7 @@ fn window_context(x: &X11) -> (ActiveWindowInfo, Window) {
             class: String::new(),
             geometry,
             window: u64::from(x.root),
+            surface: None,
         },
         x.root,
     )
@@ -524,7 +526,7 @@ fn perform_input(
         }
         Input::Tab(tab) => {
             let chord = match tab_keys(config, active, *tab) {
-                TabKeys::Chord(chord) => chord,
+                TabKeys::Chord(chord) => chord_names(&chord),
                 TabKeys::UseHerdr => return PerformOutcome::UseHerdr(*tab),
                 TabKeys::Notice(notice) => return PerformOutcome::Notice(notice),
             };

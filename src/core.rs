@@ -701,7 +701,8 @@ impl Core {
     }
 }
 
-/// Window classes that are terminals and never get labels.
+/// Window classes that are terminals and never get labels. On Wayland the class is the
+/// app ID, which is often a reverse domain name.
 pub fn is_terminal_class(class: &str) -> bool {
     matches!(
         class.to_ascii_lowercase().as_str(),
@@ -709,15 +710,20 @@ pub fn is_terminal_class(class: &str) -> bool {
             | "org.gnome.ptyxis"
             | "gnome-terminal"
             | "org.gnome.terminal"
+            | "gnome-terminal-server"
+            | "org.gnome.console"
             | "xfce4-terminal"
             | "xterm"
             | "uxterm"
             | "alacritty"
             | "kitty"
             | "foot"
+            | "footclient"
             | "org.wezfurlong.wezterm"
             | "tilix"
+            | "com.gexperts.tilix"
             | "konsole"
+            | "org.kde.konsole"
     )
 }
 
