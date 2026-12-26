@@ -84,6 +84,7 @@ pub enum SttEvent {
         id: CommandId,
         generation: u64,
         audio: Audio,
+        times: SpeechTimes,
     },
     /// No usable audio was recorded, for example silence or a lost microphone.
     DictationFailed { generation: u64 },
@@ -257,6 +258,9 @@ pub enum IoEvent {
         id: CommandId,
         generation: u64,
         text: Option<Spoken>,
+        /// When the response first arrived and when its body was complete, for metrics.
+        first_byte: Option<Instant>,
+        response_done: Option<Instant>,
     },
     /// Cloud dictation could not run (cap, key, network or provider error).
     DictationUnavailable { generation: u64, notice: Notice },

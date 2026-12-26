@@ -261,6 +261,7 @@ impl Core {
                 id,
                 generation,
                 text,
+                ..
             }) => {
                 if self.dictating(generation) {
                     let window = self.dictation_window;
@@ -357,8 +358,13 @@ impl Core {
                 id,
                 generation,
                 audio,
+                times: _,
             } => {
                 if self.dictating(generation) {
+                    out.push(Action::Parsed {
+                        id,
+                        kind: "dictation_audio",
+                    });
                     out.push(Action::Io(IoRequest::Transcribe {
                         id,
                         generation,

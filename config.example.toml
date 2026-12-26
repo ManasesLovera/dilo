@@ -1,0 +1,44 @@
+# Dilo settings. Copy this file to:
+#   ${XDG_CONFIG_HOME:-$HOME/.config}/dilo/config.toml
+#
+# Every setting is optional. An invalid value prints a clear error and uses its
+# default; the remaining settings still apply.
+
+# Seconds without speech or commands before Listening returns to Idle (1 to 600).
+listening_timeout_secs = 10
+
+# Recognitions below this confidence are ignored (0 to 1).
+min_confidence = 0.6
+
+# Silence after speech that ends a command, in milliseconds (100 to 2000).
+end_silence_ms = 160
+
+# Language that wins when the two speech models disagree and nothing else decides:
+# "es" or "en".
+primary_language = "es"
+
+# Pin one capture device by its ID or by part of its name. Omit it to follow the
+# system default input and keep reconnecting when devices change.
+# microphone = "Built-in Audio Analog Stereo"
+
+# Accept "dilo" and "hey dilo" as the first words after silence.
+# false: only Super+Space starts listening.
+wake_word = true
+
+# Extra app aliases, or replace a built-in alias (Spanish and English commands
+# both use the same folded alias names). Chrome launched through an alias always
+# gets --force-renderer-accessibility.
+[apps]
+# navegador = "google-chrome"
+# terminal = ["ptyxis", "--new-window"]
+# sideboard = "/opt/sideboard/sideboard"
+# agentes = ["ptyxis", "--", "herdr"]
+
+# Per-application keys, by lowercase window class, or "default" for all apps.
+# A terminal class without an entry starts with Ctrl+W delete-word and
+# Ctrl+Shift+W close-tab.
+[keys."ptyxis"]
+delete_word = "ctrl+w"
+next_tab = "ctrl+Page_Down"
+previous_tab = "ctrl+Page_Up"
+close_tab = "ctrl+shift+w"

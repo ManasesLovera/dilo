@@ -849,3 +849,92 @@ A temporary crate with the versions of section 4 locked 303 packages. `cargo-aud
 - Typing in each real app and in herdr, Claude Code and dani; delete-word and tab keys.
 - Both microphones, switching between them and 16 kHz capture.
 - Wake word and command accuracy with your voice.
+
+## 10. Final validation results
+
+Measured on 2026-12-25 with the release binary (Rust 1.97.1, `target/release/dilo`) on
+private Xvfb displays chosen with `-displayfd`, xfwm4 without a compositor, a private
+`dbus-run-session`, synthetic 16 kHz `espeak-ng` speech, a fake `herdr`, a temporary
+Chrome for Testing profile and a local fake OpenRouter server. The machine was loaded
+(load average 6 to 11 and swap 4.0 of 4.0 GiB in use). Synthetic accuracy is not
+accuracy with a real voice. No real microphone, user Chrome profile, real herdr or
+real OpenRouter call was used.
+
+### Measured results
+
+| Check | Target or requirement | Measured on 2026-12-25 | Result |
+| --- | --- | --- | --- |
+| Every command in Spanish and English through synthetic audio | All 18 commands in both languages work end to end | All 18 commands produced their action in both languages: labels, click, type, dictation, delete, enter, tab, escape, arrow up/down, control c, scroll up/down, open, next/previous/close tab and para/stop | Pass, with the synthetic free-text limit below |
+| Synthetic `escribe`/`type` free text | Command works; exact text is a live-voice question | Typing executed in both languages; synthetic Vosk text was not exact for every phrase (for example English `hello world` was heard partly wrong) | Command pass; exact synthetic text UNVERIFIED |
+| Cancellation | `para`/`stop` hides labels, stops pending work and dictation | Cancelled click, scroll, typing and dictation work in the synthetic runs and in the existing state, voice, keys and dictation tests | Pass |
+| Offline local commands | Local commands work with no network and no early cloud audio | Under `strace -f -e trace=network`, a local labels/click/scroll/para run made no `AF_INET` or `AF_INET6` syscalls; the fake server saw no requests before dictation activation | Pass |
+| Settings | Invalid setting shows a clear message and uses its default | `config_metrics` covers every setting, bad values, broken TOML and the example file; 8 tests pass | Pass |
+| Autostart entry | Runs only in Xfce; waits for audio and status area | `dilo.desktop` has `OnlyShowIn=XFCE;`; a test started Dilo with the audio source delayed 1.5 s and a fake StatusNotifierWatcher starting late: Dilo stayed up, answered commands, loaded models after audio appeared and registered its tray after the watcher appeared | Pass in synthetic session |
+| User install | Release binary in `~/.local/bin` with libvosk findable | `dilo install` copies the binary and `libvosk.so` to `~/.local/lib/dilo/`; `readelf -d` shows RUNPATH with the build libvosk directory and `$ORIGIN/../lib/dilo`; the installed copy runs | Pass |
+| Idle CPU | Under 5% of one core; Vosk asleep in silence | 1.121% of one core over 180.2 s; Vosk decoder threads used 0 ticks | Pass |
+| Total memory | Under 400 MB | Validation runs peaked at 267 to 288 MB VmHWM; the 180 s idle run peaked at 253.7 MB; the stability run peaked at 327 MB (334,824 kB) including its 59 MB synthetic WAV buffer | Pass |
+| 30+ minute stability | At least 30 minutes watching memory growth | 31.98 minutes (1918.6 s), sampled every 5 s while 80 command cycles ran: VmHWM stayed between 334,304 and 334,824 kB (+0.16% for the whole run); after warm-up VmRSS was 334,652 kB at 60 s, median 317,960 kB and 318,444 kB at the end (no upward trend; pages were evicted under swap pressure) | Pass for 32 minutes; 8-hour run UNVERIFIED |
+| 8-hour stability | No memory growth above 10% over 8 hours | Not run | UNVERIFIED |
+| Dependency audit | `cargo-audit` reports no vulnerability | 292 crate dependencies scanned; no vulnerability; 3 unmaintained warnings (RUSTSEC-2026-0370, 0371, 0372 via `atspi`/`zbus` 5, same as M0) | Pass with warnings |
+| Repository checks | `fmt`, `clippy -D warnings`, all tests | @@CHECKS@@ | @@CHECKS_RESULT@@ |
+
+### Latency per step
+
+Timestamps come from the app's metrics log (`speech_end -> silence_confirmed ->
+stt_done -> parsed -> action_sent -> visible`, plus `upload_start`, `first_byte` and
+`response_done` for dictation). `visible` is the X server confirming the overlay or
+input; the 33 ms compositor frame is not included and was not checked with a screen
+recording. Values are milliseconds: median, p95, max, and `n`.
+
+| Path and step | Target in section 1 or milestone | Measured (median, p95, max; n) | Result |
+| --- | --- | --- | --- |
+| Click: confirm silence, speech end to silence confirmed | 160 ms | 184.1, 212.1, 224.2; n=53 | Missed step by ~24 ms; total click still passes |
+| Click: finish decoding | 40 ms | 0.0, 0.0, 0.0; n=53 (words are decoded during the trailing silence) | Pass |
+| Click: parse and check label | 2 ms | 0.0, 0.8, 0.9; n=53 | Pass |
+| Click: hide labels, move pointer, click | 10 ms | 8.6, 17.9, 23.7; n=53 | Median passes; p95 and max miss 10 ms |
+| Click: total speech end to visible | Under 300 ms | 194.1, 228.4, 240.6; n=53 (timing loops: 194.1, 228.4, 240.6; n=50) | Pass |
+| Click with a longer possible number | ~352 ms by design, misses 300 ms | Not timed separately; `voice_app` scenario 5 clicked grid cells 48 and 32 after the 300 ms wait | UNVERIFIED timing; functional pass |
+| Labels: warm cache, after recognition (stt_done to visible) | 78 ms warm total (including 33 ms compositor) | 7.5, 14.2, 18.2; n=50 warm | Pass |
+| Labels: first cold scan, after recognition | 193 ms cold total (including 33 ms compositor) | 52.0 and 559.8 for the two cold starts (n=2) | Missed cold budget once under load |
+| Labels: all after recognition | Under 200 ms at p95 | 7.9, 90.3, 559.8; n=55 | p95 passes; max cold outlier misses |
+| Labels: total speech end to visible | Not the section 1 definition; reported for reference | Spanish timing p95 224.1; English timing p95 270.3 | Over 200 ms if measured from speech end |
+| Dictation: confirm silence | 500 ms | 500.1, 500.6, 507.3; n=30 | Pass |
+| Dictation: encode and upload (upload_start to first_byte) | 200 ms | 24.5, 247.1, 309.2; n=30 local fake server | Median passes; p95 and max miss under load |
+| Dictation: transcribe (first_byte to response_done) | 400 ms | 0.0, 0.0, 0.0; n=30 local fake server | Pass locally; real OpenRouter latency UNVERIFIED |
+| Dictation: check and type (response_done to visible) | 100 ms | 36.9, 87.7, 262.4; n=30 | Median and p95 pass; max misses |
+| Dictation: total, 30 short phrases (15 Spanish, 15 English) | Under 1.5 s at p95 for 30 phrases up to 10 s | 567.1, 789.4, 897.1; n=30 (clips were short, under about 2 s) | Pass for short clips; 10 s clips UNVERIFIED |
+| Dictation: two extra scenario dictations | Under 1.5 s | One had a 2.7 s upload/warm-gate outlier (total 3261.7 ms) on the loaded machine; n=32 pooled p95 948.1 ms | Reported miss/outlier; see limitations |
+
+`escribe`/`type` has no latency target in the brief; measured total was 1407 ms median
+(n=3; 500 ms text silence plus about 900 ms free-text decode). No target was weakened
+to make a row pass.
+
+### UNVERIFIED items
+
+| Item | Why it is UNVERIFIED |
+| --- | --- |
+| Real Xfce login, autostart after login, dual monitors, real audio routing and status icon area | The user is logged in to GNOME on Wayland; the real Xfce session was not available. Autostart and waiting were tested only on private Xvfb and D-Bus |
+| 8-hour stability run and the 10% memory-growth limit over 8 hours | Only the 32 minute stability run above was done |
+| Live voice accuracy in Spanish and English, 95% of 100 commands, wake-word false activations | Only synthetic `espeak-ng` speech was used; synthetic accuracy is not voice accuracy |
+| Both microphones, headset plug/unplug switching and 16 kHz capture from the internal microphone | No microphone was recorded; the C-Media headset was unplugged and headset testing is deferred |
+| Chrome extension on 10 everyday sites, 95% of visible links/buttons/inputs and p95 under 200 ms on real pages | Only the local fixture pages and Chrome for Testing were used |
+| Real apps: Chrome profile and live pages, Ptyxis tabs, Claude Code, dani, logged-in Claude Desktop, Zed, Spotify (snap) and Sideboard | They were not driven in the real Xfce session; AT-SPI exposure and real key maps need the user's first live test |
+| Real herdr tabs | Tests use a fake `herdr` executable; the user's real herdr tabs were never touched |
+| Typing 200 characters 20 times in each real app, and real delete-word and tab keys in each app | Verified on a GTK fixture and xterm only; real apps need the first live test |
+| Cloud dictation through the real OpenRouter service, Groq provider routing, 10-second clips, real cost and live daily cap | Only the local fake server was used; no OpenRouter credit was spent ($0.00) |
+| Compositor frame visibility delay | Metrics end at X server confirmation; no screen recording was made |
+| 300 ms longer-number wait latency | Functional behaviour is tested; latency was not timed separately |
+
+### Defects fixed during validation
+
+- The tray update (`ksni` blocking `Handle::update`) ran inside the IO thread's tokio
+  runtime and panicked as soon as the status icon existed and the state changed from
+  Idle. The tray now runs on a dedicated thread with a channel, and the startup test
+  checks a state update after the watcher appears.
+- Dilo gave up after 800 ms when no microphone was available, which could happen when
+  Xfce starts autostart before audio. It now waits for capture while accepting early
+  requests, then loads the voice models.
+- The status icon no longer fails when Xfce's status area starts after Dilo; `ksni`
+  keeps waiting for the StatusNotifierWatcher and host.
+- Dictation now records `upload_start`, `first_byte` and `response_done` in the step
+  latency log, and dictation audio records its speech timing.

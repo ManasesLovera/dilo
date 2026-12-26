@@ -9,7 +9,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, Sender, SyncSender},
+        mpsc::{self, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -51,7 +51,7 @@ use crate::{
         self, Listener,
         openrouter::{OpenRouterClient, OpenRouterConfig, OpenRouterError},
     },
-    tray::{self, TrayHandle},
+    tray,
     typed::{self, KeyLayout},
     x11::{self, X11, input::Input as X11Input, overlay::Overlay},
 };
@@ -165,10 +165,10 @@ fn run_inner(config: Config) -> Result<(), String> {
         .map_err(|error| format!("cannot spawn browser thread: {error}"))?;
 
     let tray_quit = incoming_tx.clone();
-    let tray: Option<TrayHandle> = match tray::spawn(move || {
+    let tray: Option<mpsc::Sender<crate::core::State>> = match tray::start(move || {
         let _ = tray_quit.send(Incoming::Quit);
     }) {
-        Ok(handle) => Some(handle),
+        Ok(states) => Some(states),
         Err(error) => {
             eprintln!("dilo: status icon unavailable: {error}");
             None
@@ -274,6 +274,25 @@ fn run_inner(config: Config) -> Result<(), String> {
                     .first()
                     .map_or("vosk", |candidate| candidate.engine);
                 metrics.set_engine(*id, engine);
+            }
+            CoreEvent::Stt(SttEvent::DictationAudio { id, times, .. }) => {
+                metrics.mark(*id, Step::SpeechEnd, times.speech_end);
+                metrics.mark(*id, Step::SilenceConfirmed, times.silence_confirmed);
+                metrics.mark(*id, Step::SttDone, times.stt_done);
+                metrics.set_engine(*id, "openrouter");
+            }
+            CoreEvent::Io(IoEvent::Transcribed {
+                id,
+                first_byte,
+                response_done,
+                ..
+            }) => {
+                if let Some(at) = first_byte {
+                    metrics.mark(*id, Step::FirstByte, *at);
+                }
+                if let Some(at) = response_done {
+                    metrics.mark(*id, Step::ResponseDone, *at);
+                }
             }
             CoreEvent::Io(IoEvent::Typed { id, .. })
             | CoreEvent::X11(X11Event::Typed { id, .. }) => {
@@ -442,7 +461,7 @@ fn route_actions(
                         metrics.mark(*id, Step::ActionSent, now);
                     }
                     IoRequest::Transcribe { id, .. } => {
-                        metrics.mark(*id, Step::ActionSent, now);
+                        metrics.mark(*id, Step::UploadStart, now);
                     }
                     IoRequest::Open { id, .. } => {
                         metrics.mark(*id, Step::ActionSent, now);
@@ -896,31 +915,38 @@ fn stt_thread(
             }
         },
     };
-    // Do not load the speech models when there is no usable capture device.
-    let deadline = Instant::now() + Duration::from_millis(800);
-    let capturing = loop {
-        match reader.status() {
-            AudioStatus::Capturing(_) => break true,
-            AudioStatus::Failed(_, _) => break false,
-            AudioStatus::Waiting => {
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+    // Do not load the speech models until audio capture works, and do not give up
+    // when the display manager starts Dilo before the audio server: keep waiting
+    // while keeping early requests for the listener.
+    let mut pending = Vec::new();
+    while !matches!(reader.status(), AudioStatus::Capturing(_)) {
+        match requests.try_recv() {
+            Ok(request) => pending.push(request),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return,
         }
-    };
-    if !capturing {
-        eprintln!("dilo: no microphone input; voice commands are disabled");
-        return;
+        thread::sleep(Duration::from_millis(50));
     }
-    let listener = match Listener::new(&config, generation) {
+    let mut listener = match Listener::new(&config, generation) {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("dilo: speech models unavailable: {error}");
             return;
         }
     };
+    for request in pending {
+        match listener.request(request) {
+            Ok(events) => {
+                for event in events {
+                    let _ = incoming.send(Incoming::Core(CoreEvent::Stt(event)));
+                }
+            }
+            Err(error) => {
+                eprintln!("dilo: speech stopped: {error}");
+                return;
+            }
+        }
+    }
     if let Some(start) = start_audio {
         start.store(true, Ordering::Release);
     }
@@ -945,7 +971,7 @@ fn io_thread(
     listener: std::os::unix::net::UnixListener,
     requests: tokio_mpsc::UnboundedReceiver<IoRequest>,
     incoming: Sender<Incoming>,
-    tray: Option<TrayHandle>,
+    tray: Option<mpsc::Sender<crate::core::State>>,
     ready: SyncSender<Result<(), String>>,
     generation: Generation,
     browser_tx: Sender<BrowserTask>,
@@ -1224,6 +1250,7 @@ fn io_thread(
                                 let incoming_task = incoming.clone();
                                 let samples = audio.0;
                                 let task = tokio::spawn(async move {
+                                    let request_started = Instant::now();
                                     let ready = loop {
                                         let current = *status.borrow_and_update();
                                         match current {
@@ -1241,11 +1268,19 @@ fn io_thread(
                                     }
                                     match client.transcribe_audio(&samples).await {
                                         Ok(transcript) => {
+                                            let first_byte = transcript
+                                                .first_byte
+                                                .map(|elapsed| request_started + elapsed);
+                                            let response_done = transcript
+                                                .response_done
+                                                .map(|elapsed| request_started + elapsed);
                                             let _ = incoming_task.send(Incoming::Core(
                                                 CoreEvent::Io(IoEvent::Transcribed {
                                                     id,
                                                     generation,
                                                     text: Some(transcript.text),
+                                                    first_byte,
+                                                    response_done,
                                                 }),
                                             ));
                                         }
@@ -1270,8 +1305,8 @@ fn io_thread(
                             }
                         }
                         IoRequest::Status(state) => {
-                            if let Some(handle) = &tray {
-                                tray::set_state(handle, state);
+                            if let Some(states) = &tray {
+                                let _ = states.send(state);
                             }
                         }
                         IoRequest::Complete { id, outcome } => {

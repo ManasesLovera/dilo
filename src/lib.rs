@@ -8,6 +8,7 @@ pub mod browser;
 pub mod command;
 pub mod config;
 pub mod core;
+pub mod desktop;
 pub mod herdr;
 pub mod ipc;
 pub mod labels;

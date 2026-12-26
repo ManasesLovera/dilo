@@ -724,8 +724,8 @@ impl OpenRouterClient {
             )
             .await;
 
-        let text = match primary_res {
-            Ok(text) => text,
+        let (text, first_byte_at, response_done_at) = match primary_res {
+            Ok(timed) => timed,
             Err(primary_err) if primary_err.should_try_backup() => {
                 let Some(backup_model) = self.config.backup_model.as_deref() else {
                     return Err(primary_err);
@@ -756,6 +756,8 @@ impl OpenRouterClient {
             confidence: None,
             engine: ENGINE_NAME,
             elapsed,
+            first_byte: Some(first_byte_at.saturating_duration_since(started)),
+            response_done: Some(response_done_at.saturating_duration_since(started)),
         })
     }
 
@@ -765,7 +767,7 @@ impl OpenRouterClient {
         audio_seconds: f64,
         wav_b64: &str,
         estimated_cost_usd: f64,
-    ) -> Result<String, OpenRouterError> {
+    ) -> Result<(String, Instant, Instant), OpenRouterError> {
         let day = utc_today();
         let reservation = self
             .ledger
@@ -810,6 +812,7 @@ impl OpenRouterClient {
             }
         };
 
+        let first_byte_at = Instant::now();
         let status = response.status();
         if !status.is_success() {
             // Drain body so the connection can be reused, but never inspect or log it.
@@ -822,6 +825,7 @@ impl OpenRouterClient {
         }
 
         let payload = response.bytes().await.map_err(map_reqwest_error)?;
+        let response_done_at = Instant::now();
         let parsed: TranscriptionResponse =
             serde_json::from_slice(&payload).map_err(|_| OpenRouterError::MalformedResponse)?;
 
@@ -838,7 +842,7 @@ impl OpenRouterClient {
             tracing::warn!(engine = ENGINE_NAME, error = %err, "failed to reconcile usage ledger");
         }
 
-        Ok(parsed.text)
+        Ok((parsed.text, first_byte_at, response_done_at))
     }
 }
 

@@ -1,9 +1,14 @@
 //! Status icon showing Idle, Listening and Dictating, plus a quit item.
 //!
-//! The tray is optional: when no StatusNotifier host is running, [`spawn`] returns
-//! an error and the rest of Dilo keeps working.
+//! The tray is optional: when no StatusNotifier host is running, [`spawn`] keeps the
+//! service alive and the icon appears once the status area starts. A missing D-Bus
+//! session or failure to start the tray service is an error and the rest of Dilo
+//! keeps working.
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, mpsc},
+    thread,
+};
 
 use ksni::{
     ToolTip, Tray,
@@ -95,10 +100,39 @@ impl Tray for DiloTray {
 /// A running tray handle.
 pub type TrayHandle = Handle<DiloTray>;
 
-/// Starts the tray in the background. An error means there is no tray host or
-/// session bus; Dilo still runs.
+/// Starts the tray in the background. At login the status area may start after
+/// Dilo; with SNI assumed available, the service waits for the watcher and host
+/// instead of failing. An error means the service could not start at all, and Dilo
+/// still runs.
 pub fn spawn(quit: impl Fn() + Send + Sync + 'static) -> Result<TrayHandle, ksni::Error> {
-    DiloTray::new(quit).spawn()
+    DiloTray::new(quit).assume_sni_available(true).spawn()
+}
+
+/// Starts a dedicated thread that owns the tray handle and applies state changes
+/// sent through the returned channel. ksni's blocking update must not run inside
+/// the IO thread's tokio runtime.
+pub fn start(quit: impl Fn() + Send + Sync + 'static) -> Result<mpsc::Sender<State>, String> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("dilo-tray".into())
+        .spawn(move || match spawn(quit) {
+            Ok(handle) => {
+                let (states, updates) = mpsc::channel();
+                let _ = ready_tx.send(Ok(states));
+                while let Ok(state) = updates.recv() {
+                    set_state(&handle, state);
+                }
+                let _ = handle.shutdown();
+            }
+            Err(error) => {
+                let _ = ready_tx.send(Err(error.to_string()));
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    match ready_rx.recv() {
+        Ok(result) => result,
+        Err(_) => Err("the tray thread stopped before it was ready".to_owned()),
+    }
 }
 
 /// Updates the state shown by the icon.

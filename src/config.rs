@@ -122,7 +122,7 @@ pub struct Config {
     pub primary_language: Lang,
     /// `None` follows the system default input.
     pub microphone: Option<String>,
-    /// Whether the wake phrase "hey dilo" can activate listening while idle.
+    /// Whether the wake phrase "dilo" or "hey dilo" can activate listening while idle.
     pub wake_word: bool,
     pub apps: Apps,
     /// By lowercase window class; see [`Config::keys_for`].

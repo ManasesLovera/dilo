@@ -159,6 +159,16 @@ fn broken_and_missing_files() {
 const MS: Duration = Duration::from_millis(1);
 
 #[test]
+fn example_settings_file_is_valid_and_matches_the_defaults() {
+    let text =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml"))
+            .expect("read config.example.toml");
+    let (config, errors) = Config::parse(&text);
+    assert_eq!(errors, []);
+    assert_eq!(config, Config::default());
+}
+
+#[test]
 fn statistics() {
     assert_eq!(Stats::of(Vec::new()), None);
     let stats = Stats::of((1..=100).rev().map(|n| n * MS).collect()).unwrap();

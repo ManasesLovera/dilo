@@ -19,6 +19,10 @@ fn main() {
         Ok(dir) if library.is_file() => {
             println!("cargo::rustc-link-search=native={}", dir.display());
             println!("cargo::rustc-link-arg=-Wl,-rpath,{}", dir.display());
+            // Also beside an installed binary: ~/.local/bin/dilo finds
+            // ~/.local/lib/dilo/libvosk.so through `dilo install`.
+            println!("cargo::rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/dilo");
+            println!("cargo::rustc-env=DILO_VOSK_LIB_DIR={}", dir.display());
         }
         _ => println!(
             "cargo::error=libvosk.so not found in {:?}. Unpack vosk-linux-x86_64-0.3.45.zip \
