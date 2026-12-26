@@ -180,6 +180,9 @@ A known key with the wrong type or an invalid value fails with `InvalidArguments
 | `extension-version` | `s` | For messages only |
 | `hotkey-bound` | `b` | Whether the hotkey works in this session |
 
+The user can choose another accelerator, or none, in the extension's settings. It then
+replaces the `hotkey` option, and `hotkey-bound` is about the one in use.
+
 If `hotkey-bound` is false, Dilo prints a warning and keeps running: the wake word, the
 logo and `dilo box` still work.
 
