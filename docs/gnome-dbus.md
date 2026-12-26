@@ -156,7 +156,8 @@ document is version 1.
 - A changed signature needs a new interface name, `Shell2`.
 
 Another `Hello` from the same caller ends the old session as if Dilo had left and starts
-a new one. Signals sent before the reply to `Hello` belong to the old session, and Dilo
+a new one: running input stops, and the old overlay, typed box, logo and hotkey are
+removed before the reply. Signals sent before the reply to `Hello` belong to the old session, and Dilo
 drops them.
 
 ### Hello options
@@ -215,6 +216,10 @@ asynchronous work; a call that arrives during it waits for its result.
 one only after the previous reply. If one arrives while another runs, it fails with
 `Busy`. All other methods work while input runs.
 
+Before its first event, an input method returns to the main loop once at low priority and
+then makes the checks below. If Shell was stalled, a `Cancel` or `Hello` already waiting
+behind the request is handled first, so an outdated click or key does not run late.
+
 ### Input checks
 
 Every input method takes `window`, the `id` of the window the request is meant for. The
@@ -262,8 +267,8 @@ point gives `PointBlocked`.
 | `Cancel` | `t` generation | none | 1 s |
 
 When a wait runs out, Dilo treats the request as failed and never repeats it. If it was
-an input method, Dilo increases its shared generation and sends `Cancel` with it. After two timeouts in a row it
-treats the extension as gone, see Restarts.
+an input method, Dilo increases its shared generation and sends `Cancel` with it. After
+two timeouts in a row the extension counts as stalled, see Extension stalls.
 
 ### Method: ShowOverlay
 
@@ -317,6 +322,10 @@ another Shell dialog is open, it fails with `InputBlocked`.
   Opening and closing the box MUST NOT send `ActiveWindowChanged`. On Enter, the window
   has its focus back before `BoxSubmitted` is sent.
 - The text is cleared from the box as soon as it closes.
+- The hotkey MUST still work while the box is open and send `HotkeyPressed`, not type
+  into the box. The extension leaves the box open; Dilo cancels as usual and closes it
+  with `HideOverlay`, so its text is never submitted. In other Shell dialogs and while
+  locked, the hotkey does nothing.
 
 ### Method: Click
 
@@ -409,9 +418,9 @@ They MUST NOT contain typed text, window titles or `app_id`.
 
 | Name | Meaning | What Dilo does |
 | --- | --- | --- |
-| `NotAuthorized` | The caller is not the verified Dilo | Stop with an explanation |
+| `NotAuthorized` | The caller is not the verified Dilo | Explain; exit at startup, else wait for a new owner |
 | `NoSession` | No `Hello` yet, or the session ended | Cancel the request, call `Hello` once |
-| `UnsupportedVersion` | No common version | Stop and say which side to update |
+| `UnsupportedVersion` | No common version | Say which side to update; exit at startup, else wait for a new owner |
 | `InvalidArguments` | A value is out of range | Cancel the request and log the error name |
 | `Stale` | The generation is old | Cancel the request |
 | `Cancelled` | Stopped by a newer generation | Cancel the request |
@@ -453,8 +462,27 @@ When Dilo sees the name lose its owner (`NameOwnerChanged`), it:
    notice or a box from before are not restored.
 
 At startup, Dilo waits up to 10 s for the name. Then it exits with an error that says how
-to install and enable the extension. If `Hello` fails on a reconnect, Dilo tries again
-only when the name's owner changes.
+to install and enable the extension.
+
+If `Hello` returns an error on a reconnect, Dilo prints it and tries again only when the
+name's owner changes. If `Hello` times out, the rules for a stall apply.
+
+### Extension stalls
+
+GNOME Shell can stop answering for a while and keep its name, so no owner change follows.
+After two timeouts in a row, or one timed-out `Hello` on a reconnect, Dilo:
+
+1. Does steps 1 to 3 above, as if the name had lost its owner.
+2. Calls `Hello` with its current generation, and repeats it 2 s after each timeout until
+   it gets a reply or the owner changes. Only one `Hello` is pending at a time, and late
+   replies to earlier ones are ignored.
+3. On success, continues as after a restart: the new `Hello` has cleared the old overlay
+   and box, and Dilo sends the current status with `SetStatus`.
+4. If the reply is an error, waits for the owner to change. If the owner changes first,
+   stops retrying and follows Extension stops.
+
+Any reply, including an error, resets the count of timeouts. At startup, a `Hello` that
+times out is repeated in the same way within the 10 s limit.
 
 ### Dilo stops
 
