@@ -856,9 +856,9 @@ Measured on 2026-12-25 with the release binary (Rust 1.97.1, `target/release/dil
 private Xvfb displays chosen with `-displayfd`, xfwm4 without a compositor, a private
 `dbus-run-session`, synthetic 16 kHz `espeak-ng` speech, a fake `herdr`, a temporary
 Chrome for Testing profile and a local fake OpenRouter server. The machine was loaded
-(load average 6 to 11 and swap 4.0 of 4.0 GiB in use). Synthetic accuracy is not
-accuracy with a real voice. No real microphone, user Chrome profile, real herdr or
-real OpenRouter call was used.
+(load average 6 to 36 across the runs and swap 4.0 of 4.0 GiB in use). Synthetic
+accuracy is not accuracy with a real voice. No real microphone, user Chrome profile,
+real herdr or real OpenRouter call was used.
 
 ### Measured results
 
@@ -876,7 +876,7 @@ real OpenRouter call was used.
 | 30+ minute stability | At least 30 minutes watching memory growth | 31.98 minutes (1918.6 s), sampled every 5 s while 80 command cycles ran: VmHWM stayed between 334,304 and 334,824 kB (+0.16% for the whole run); after warm-up VmRSS was 334,652 kB at 60 s, median 317,960 kB and 318,444 kB at the end (no upward trend; pages were evicted under swap pressure) | Pass for 32 minutes; 8-hour run UNVERIFIED |
 | 8-hour stability | No memory growth above 10% over 8 hours | Not run | UNVERIFIED |
 | Dependency audit | `cargo-audit` reports no vulnerability | 292 crate dependencies scanned; no vulnerability; 3 unmaintained warnings (RUSTSEC-2026-0370, 0371, 0372 via `atspi`/`zbus` 5, same as M0) | Pass with warnings |
-| Repository checks | `fmt`, `clippy -D warnings`, all tests | `cargo fmt --all --check` and `cargo clippy --all-targets --all-features -- -D warnings` passed. `cargo test --all-features` as one command did not pass in loaded runs earlier on 2026-12-25 (load average 10 to 28 from other projects' builds): `atspi` timed out once (passed alone), `chrome_app` failed navigation in 4 of 5 logged runs (test timing fix below), and debug `voice_app` reported 5.3 to 5.7% idle CPU with 14 to 45 Vosk ticks (dev profile earshot fix below). After those fixes, every target ran once, one at a time, from 21:26 to 21:36 with load average 6.6 to 8.3: lib, bins, atspi, audio, browser, chrome_app, config_metrics, desktop, dictation_app, herdr, keys_tabs, openrouter, parser, speech, startup, state, typed_app, voice_app, x11 and doc all passed on attempt 1 with no retries. Debug `voice_app` now reported 2.024% idle CPU and 0 Vosk ticks. The single full `cargo test --all-features` command was not rerun as one green run after these fixes. | All targets passed individually; full single-command run UNVERIFIED green |
+| Repository checks | `fmt`, `clippy -D warnings`, all tests | `cargo fmt --all --check` and `cargo clippy --all-targets --all-features -- -D warnings` passed. After the round-1 fixes, `cargo test --all-features --no-fail-fast` ran once from 22:42 to 23:05 (load average 18.79 before, 9.90 after, with a spike to 131 during the run) and exited 101: only `typed_app` failed, at `xfwm4 did not become ready`; every other target passed, including `atspi`, `browser`, `chrome_app`, `dictation_app`, `speech`, `voice_app` (idle 1.963% of one core, 0 Vosk ticks) and `x11`, with 2 ignored tests (live OpenRouter and the x11 sigterm helper). `typed_app` passed alone at load average 10.22 to 10.81. Earlier targeted runs after the fixes: `lib` 35 passed at load 17.64 to 19.08; `startup` 2 passed at load 25.04 to 23.97; `dictation_app` passed at load 15.74 to 14.69; `browser` failed twice under load (extension did not connect at load 19 to 26; 17 of 20 labels at load 23.49 to 24.86) and passed at load 18.91 to 19.06; `chrome_app` passed at load 22.29 to 23.80 and 21.26 to 18.87, and failed once at load 24.95 to 21.26 with `clic 2` rejected as click failed. The single full `cargo test --all-features` command did not pass in this run. | All targets pass individually; full single-command run failed only `typed_app` under a load spike; not green as one command |
 
 ### Latency per step
 
@@ -898,12 +898,12 @@ recording. Values are milliseconds: median, p95, max, and `n`.
 | Labels: first cold scan, after recognition | 193 ms cold total (including 33 ms compositor) | 52.0 and 559.8 for the two cold starts (n=2) | Missed cold budget once under load |
 | Labels: all after recognition | Under 200 ms at p95 | 7.9, 90.3, 559.8; n=55 | p95 passes; max cold outlier misses |
 | Labels: total speech end to visible | Not the section 1 definition; reported for reference | Spanish timing p95 224.1; English timing p95 270.3 | Over 200 ms if measured from speech end |
-| Dictation: confirm silence | 500 ms | 500.1, 500.6, 507.3; n=30 | Pass |
-| Dictation: encode and upload (upload_start to first_byte) | 200 ms | 24.5, 247.1, 309.2; n=30 local fake server | Median passes; p95 and max miss under load |
-| Dictation: transcribe (first_byte to response_done) | 400 ms | 0.0, 0.0, 0.0; n=30 local fake server | Pass locally; real OpenRouter latency UNVERIFIED |
-| Dictation: check and type (response_done to visible) | 100 ms | 36.9, 87.7, 262.4; n=30 | Median and p95 pass; max misses |
-| Dictation: total, 30 short phrases (15 Spanish, 15 English) | Under 1.5 s at p95 for 30 phrases up to 10 s | 567.1, 789.4, 897.1; n=30 (clips were short, under about 2 s) | Pass for short clips; 10 s clips UNVERIFIED |
-| Dictation: two extra scenario dictations | Under 1.5 s | One had a 2.7 s upload/warm-gate outlier (total 3261.7 ms) on the loaded machine; n=32 pooled p95 948.1 ms | Reported miss/outlier; see limitations |
+| Dictation: confirm silence | 500 ms | 500.1, 524.5, 541.3; n=26 | Median passes; p95 and max miss under load |
+| Dictation: encode and upload (upload_start to first_byte) | 200 ms | 271.7, 2774.3, 3216.3; n=26 local fake server, load average 15 to 20 | Missed; includes the warm-up wait after the clock fix; earlier n=30 run at load 6 to 11 measured 24.5, 247.1, 309.2 before the clock fix |
+| Dictation: transcribe (first_byte to response_done) | 400 ms | 0.0, 0.0, 0.0; n=26 local fake server | Pass locally; real OpenRouter latency UNVERIFIED |
+| Dictation: check and type (response_done to visible) | 100 ms | 53.9, 517.6, 2028.0; n=26 | Median passes; p95 and max miss under load |
+| Dictation: total, short phrases (12 Spanish, 14 English) | Under 1.5 s at p95 for 30 phrases up to 10 s | 828.3, 3729.2, 4020.1; n=26 at load average 15 to 20; earlier n=30 run at load 6 to 11 measured 567.1, 789.4, 897.1 | Median passes; p95 and max miss in the loaded re-measurement; 10 s clips UNVERIFIED |
+| Dictation: two extra scenario dictations | Under 1.5 s | One had a 2.7 s upload/warm-gate outlier (total 3261.7 ms) on the loaded machine; totals are unaffected by the clock fix; n=32 pooled p95 948.1 ms | Reported miss/outlier; see limitations |
 
 `escribe`/`type` has no latency target in the brief; measured total was 1407 ms median
 (n=3; 500 ms text silence plus about 900 ms free-text decode). No target was weakened
@@ -937,16 +937,32 @@ to make a row pass.
 - The status icon no longer fails when Xfce's status area starts after Dilo; `ksni`
   keeps waiting for the StatusNotifierWatcher and host.
 - Dictation now records `upload_start`, `first_byte` and `response_done` in the step
-  latency log, and dictation audio records its speech timing.
+  latency log, and dictation audio records its speech timing. The clock now starts
+  just before `transcribe_audio`, so a warm-up wait stays in the upload step instead
+  of appearing in check-and-type; `dictation_app` scenario E holds warm-up for 4 s
+  and asserts the wait is in `UploadStart -> FirstByte`, not after `ResponseDone`.
+- Chrome extension frame recovery: `extension/background.js` forgot a frame after a
+  single 1 s timeout or send error, so later `etiquetas` calls returned partial labels
+  or only the grid. It now keeps the frame after a timeout and removes it only on
+  unload or when Chrome confirms the frame is gone. A Node simulation of the real
+  `background.js` with one slow main-frame reply recovers from 6 labels to 20 and 20
+  on the next two requests; the old code failed at 6.
+- Dictation without a microphone: the audio wait queued `StartDictation` forever, so
+  `dictado` stayed in Dictating. It now answers `StartDictation` with
+  `DictationFailed` until capture works and prints one `waiting for microphone`
+  message that includes any `Failed` reason. The startup test checks `dictado`
+  returns to Idle and the message appears once; a unit test checks the failure reason.
+- Chrome test navigation: the earlier claim that this was "not an app or extension
+  bug" and that labels "always passed" was wrong. Failures at lines 831, 844, 867 and
+  699 included missing labels and `clic 2` click failures before navigation; the
+  background frame bug above is a real cause. The navigation helper now opens
+  `chrome://version` through Chrome's DevTools HTTP endpoint instead of XTEST typing,
+  with longer waits for Chrome startup and overlays. After the fixes `chrome_app`
+  passed at load average 22.29 to 23.80 and 21.26 to 18.87, and failed once at load
+  average 24.95 to 21.26 with `clic 2` rejected as click failed. The full-suite run
+  later passed `chrome_app` in 10.09 s.
 - Debug idle CPU: `earshot` now builds with `opt-level = 3` in the dev profile, so
   the debug binary measures realistic idle CPU instead of unoptimized detector
   overhead. A direct debug probe went from 6.1% to 2.0% of one core; release idle
   CPU was already 1.121%. The idle test target passed alone at 2.024% and 0 Vosk
   ticks with load average 7.46 to 6.64.
-- Chrome test navigation timing: `chrome_app_end_to_end` failed at `tests/chrome_app.rs:901`
-  in 4 of 5 loaded runs. The evidence is test timing in the XTEST navigation helper,
-  not an app or extension bug: extension labels, click and clear always passed
-  before navigation, and one run typed only `ion` into the omnibox. The test now
-  waits 500 ms after Ctrl+L, types with 20 ms between keys and waits 400 ms before
-  Enter, without changing any assertion. It passed on attempt 1 of the sequential
-  suite run in 6.09 s with load average 7.40 to 8.26.
