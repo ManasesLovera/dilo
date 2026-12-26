@@ -1,0 +1,9 @@
+{
+  "uuid": "dilo@manaseslovera.com",
+  "name": "Dilo",
+  "description": "Lets the Dilo voice remote control see the active window, draw labels, and click and type on GNOME.",
+  "shell-version": ["50"],
+  "version-name": "0.1.0",
+  "url": "https://github.com/ManasesLovera/dilo",
+  "settings-schema": "org.gnome.shell.extensions.dilo"
+}
