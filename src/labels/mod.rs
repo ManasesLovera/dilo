@@ -7,7 +7,7 @@ use ::atspi::{ObjectRefOwned, Role, State, StateSet};
 pub mod atspi;
 pub mod grid;
 
-/// A rectangle in desktop coordinates: root window pixels on X11.
+/// A rectangle in desktop coordinates: root window pixels on X11, stage units on GNOME.
 ///
 /// Producers convert to these coordinates (window coordinates plus the window origin).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -45,6 +45,52 @@ impl Rect {
             width,
             height,
         })
+    }
+}
+
+/// The surface an application draws on, where that is not simply its visible window.
+///
+/// On GNOME the buffer can include a shadow, and applications measure in their own
+/// units; see "Mapping AT-SPI coordinates" in `docs/gnome-dbus.md`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Surface {
+    /// The whole surface in desktop coordinates, shadow included.
+    pub buffer: Rect,
+    /// Desktop units per application unit. Always finite and positive.
+    pub scale: f64,
+}
+
+// `scale` is never NaN, so equality is total.
+impl Eq for Surface {}
+
+impl Surface {
+    /// The desktop position of the application's (0, 0), found by comparing the size
+    /// it reports for its window with the visible `frame` and with the buffer. `None`
+    /// if the size fits neither.
+    pub fn origin(&self, frame: Rect, width: i32, height: i32) -> Option<(i32, i32)> {
+        let fits = |rect: Rect| {
+            let close =
+                |own: i32, size: u32| (f64::from(own) * self.scale - f64::from(size)).abs() <= 2.0;
+            close(width, rect.width) && close(height, rect.height)
+        };
+        [frame, self.buffer]
+            .into_iter()
+            .find(|rect| fits(*rect))
+            .map(|rect| (rect.x, rect.y))
+    }
+
+    /// Converts application coordinates to desktop coordinates, rounding once.
+    pub fn to_desktop(&self, origin: (i32, i32), rect: Rect) -> Rect {
+        // Float to integer casts saturate, so absurd extents cannot wrap around.
+        let position =
+            |start: i32, own: i32| (f64::from(start) + f64::from(own) * self.scale).round() as i32;
+        let size = |own: u32| (f64::from(own) * self.scale).round() as u32;
+        Rect {
+            x: position(origin.0, rect.x),
+            y: position(origin.1, rect.y),
+            width: size(rect.width),
+            height: size(rect.height),
+        }
     }
 }
 
@@ -374,5 +420,68 @@ mod tests {
             (100, 200),
         );
         assert_eq!((converted.x, converted.y), (85, 225));
+    }
+
+    /// The example in docs/gnome-dbus.md.
+    const FRAME: Rect = Rect {
+        x: 126,
+        y: 123,
+        width: 800,
+        height: 600,
+    };
+    const SHADOWED: Surface = Surface {
+        buffer: Rect {
+            x: 100,
+            y: 100,
+            width: 852,
+            height: 652,
+        },
+        scale: 1.0,
+    };
+
+    fn button(x: i32, y: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            width: 80,
+            height: 30,
+        }
+    }
+
+    #[test]
+    fn surfaces_with_and_without_the_shadow_give_the_same_place() {
+        let frame = SHADOWED.origin(FRAME, 800, 600).unwrap();
+        let buffer = SHADOWED.origin(FRAME, 852, 652).unwrap();
+        assert_eq!((frame, buffer), ((126, 123), (100, 100)));
+        assert_eq!(
+            SHADOWED.to_desktop(frame, button(24, 380)),
+            button(150, 503)
+        );
+        assert_eq!(
+            SHADOWED.to_desktop(buffer, button(50, 403)),
+            button(150, 503)
+        );
+        assert_eq!(SHADOWED.origin(FRAME, 802, 598), Some((126, 123)));
+        assert_eq!(SHADOWED.origin(FRAME, 803, 600), None);
+    }
+
+    #[test]
+    fn surface_coordinates_are_scaled_and_rounded_once() {
+        let surface = Surface {
+            scale: 1.5,
+            ..SHADOWED
+        };
+        assert_eq!(surface.origin(FRAME, 533, 400), Some((126, 123)));
+        assert_eq!(
+            surface.to_desktop((-10, 20), button(3, 5)),
+            Rect {
+                x: -6,
+                y: 28,
+                width: 120,
+                height: 45,
+            }
+        );
+        let absurd = surface.to_desktop((0, 0), button(i32::MIN, i32::MAX));
+        assert_eq!((absurd.x, absurd.y), (i32::MIN, i32::MAX));
     }
 }

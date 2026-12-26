@@ -14,7 +14,7 @@ use std::{fmt, time::Instant};
 use crate::{
     command::{Key, Recognition, Scroll, Tab},
     core::State,
-    labels::{Label, Rect},
+    labels::{Label, Rect, Surface},
     metrics::CommandId,
     widget::WidgetStatus,
 };
@@ -119,8 +119,12 @@ pub struct ActiveWindowInfo {
     /// Visible window area without shadows, in the coordinates of [`Rect`].
     pub geometry: Rect,
     /// Backend-specific ID of the active toplevel, stable while the window exists.
-    /// On X11 it is the window ID, or the root window when no window is active.
+    /// On X11 it is the window ID, or the root window when no window is active. On
+    /// GNOME it is Mutter's window ID, or 0 when no window has focus.
     pub window: u64,
+    /// How the application's own coordinates map to the desktop, if not one to one
+    /// from the corner of `geometry`.
+    pub surface: Option<Surface>,
 }
 
 /// A fixed, localized-safe message drawn by the overlay.
