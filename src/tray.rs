@@ -18,66 +18,14 @@ use ksni::{
 
 use crate::core::State;
 
-/// Source of the tray icon: the exact pixel art grid, embedded at build time.
-const LOGO_MAP: &str = include_str!("../assets/logo/logo.map");
-const LOGO_SIZE: usize = 32;
-
-/// Converts one symbol of `assets/logo/logo.map` to ARGB32 bytes.
-const fn symbol_argb(symbol: u8) -> [u8; 4] {
-    match symbol {
-        b'.' => [0x00, 0x00, 0x00, 0x00],
-        b'K' => [0xFF, 0x14, 0x21, 0x3D],
-        b'W' => [0xFF, 0xFF, 0xFF, 0xFF],
-        b'n' => [0xFF, 0x8E, 0x9D, 0xB5],
-        b'O' => [0xFF, 0xFF, 0x91, 0x42],
-        b'l' => [0xFF, 0xFF, 0xC7, 0x9A],
-        b'o' => [0xFF, 0xD4, 0x65, 0x1E],
-        b'c' => [0xFF, 0xFF, 0x5D, 0x5D],
-        b'M' => [0xFF, 0x5B, 0x6B, 0x86],
-        _ => panic!("unsupported symbol in assets/logo/logo.map"),
-    }
-}
-
-/// Expands the map to ARGB32 network byte order pixels at compile time.
-const fn parse_logo(map: &[u8]) -> [u8; LOGO_SIZE * LOGO_SIZE * 4] {
-    let mut pixels = [0u8; LOGO_SIZE * LOGO_SIZE * 4];
-    let mut column = 0;
-    let mut row = 0;
-    let mut i = 0;
-    while i < map.len() {
-        let symbol = map[i];
-        if symbol == b'\n' {
-            assert!(column == LOGO_SIZE, "logo.map rows must be 32 pixels wide");
-            column = 0;
-            row += 1;
-        } else {
-            assert!(row < LOGO_SIZE, "logo.map must have 32 rows");
-            assert!(column < LOGO_SIZE, "logo.map rows must be 32 pixels wide");
-            let argb = symbol_argb(symbol);
-            let offset = (row * LOGO_SIZE + column) * 4;
-            pixels[offset] = argb[0];
-            pixels[offset + 1] = argb[1];
-            pixels[offset + 2] = argb[2];
-            pixels[offset + 3] = argb[3];
-            column += 1;
-        }
-        i += 1;
-    }
-    assert!(
-        row == LOGO_SIZE && column == 0,
-        "logo.map must have 32 rows"
-    );
-    pixels
-}
-
-const LOGO_PIXELS: [u8; LOGO_SIZE * LOGO_SIZE * 4] = parse_logo(LOGO_MAP.as_bytes());
+use crate::logo::{self, SIZE as LOGO_SIZE};
 
 /// The same Dilo pixel art logo in every state; state stays in title, tooltip and menu.
 fn logo_icon() -> Icon {
     Icon {
         width: LOGO_SIZE as i32,
         height: LOGO_SIZE as i32,
-        data: LOGO_PIXELS.to_vec(),
+        data: logo::PIXELS.to_vec(),
     }
 }
 

@@ -25,6 +25,12 @@ primary_language = "es"
 # false: only Super+Space starts listening.
 wake_word = true
 
+# Show the small floating Dilo logo at the top center of the primary monitor.
+floating_logo = true
+
+# Logo size multiplier, a whole number from 1 to 8 (2 draws 64x64).
+floating_logo_scale = 2
+
 # Extra app aliases, or replace a built-in alias (Spanish and English commands
 # both use the same folded alias names). Chrome launched through an alias always
 # gets --force-renderer-accessibility.

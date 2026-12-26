@@ -19,6 +19,8 @@ fn settings_override_defaults() {
         primary_language = "en"
         microphone = "Headset"
         wake_word = false
+        floating_logo = false
+        floating_logo_scale = 3
         [apps]
         "Música" = "spotify"
         terminal = ["xterm", "-fg", "white"]
@@ -38,6 +40,10 @@ fn settings_override_defaults() {
     assert_eq!(config.microphone.as_deref(), Some("Headset"));
     assert!(!config.wake_word);
     assert!(Config::default().wake_word);
+    assert!(!config.floating_logo);
+    assert!(Config::default().floating_logo);
+    assert_eq!(config.floating_logo_scale, 3);
+    assert_eq!(Config::default().floating_logo_scale, 2);
     assert_eq!(config.apps["musica"], ["spotify"]);
     assert_eq!(config.apps["terminal"], ["xterm", "-fg", "white"]);
     assert_eq!(config.apps["editor"], ["zed"]);
@@ -115,6 +121,13 @@ fn each_invalid_setting_is_reported_and_keeps_its_default() {
         ("microphone = \"\"", "microphone"),
         ("wake_word = \"no\"", "wake_word"),
         ("wake_word = 1", "wake_word"),
+        ("floating_logo = \"no\"", "floating_logo"),
+        ("floating_logo = 1", "floating_logo"),
+        ("floating_logo_scale = 0", "floating_logo_scale"),
+        ("floating_logo_scale = 9", "floating_logo_scale"),
+        ("floating_logo_scale = -2", "floating_logo_scale"),
+        ("floating_logo_scale = \"2\"", "floating_logo_scale"),
+        ("floating_logo_scale = 2.5", "floating_logo_scale"),
         ("apps = 1", "apps"),
         ("[apps]\nterminal = []", "apps.terminal"),
         ("[apps]\nterminal = [\"x\", 1]", "apps.terminal"),
@@ -135,6 +148,22 @@ fn each_invalid_setting_is_reported_and_keeps_its_default() {
         assert_eq!(errors.len(), 1, "{text:?}");
         assert_eq!(errors[0].setting, setting, "{text:?}");
         assert_eq!(config, Config::default(), "{text:?}");
+    }
+}
+
+#[test]
+fn invalid_floating_logo_settings_report_a_clear_error_and_use_defaults() {
+    for (text, setting) in [
+        ("floating_logo_scale = 0", "floating_logo_scale"),
+        ("floating_logo = 1", "floating_logo"),
+    ] {
+        let (config, errors) = Config::parse(text);
+        assert_eq!(config, Config::default(), "{text}");
+        assert_eq!(errors.len(), 1, "{text}");
+        assert_eq!(errors[0].setting, setting, "{text}");
+        let message = errors[0].to_string();
+        assert!(message.contains(setting), "{message}");
+        assert!(message.contains("using the default"), "{message}");
     }
 }
 

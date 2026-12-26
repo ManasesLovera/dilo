@@ -10,6 +10,7 @@ use dilo::{
         Rejection, SpeechTimes, Spoken, SttEvent, SttRequest, X11Event, X11Request,
     },
     metrics::CommandId,
+    widget::WidgetStatus,
 };
 
 /// A core with a fake clock.
@@ -1217,4 +1218,81 @@ fn dictation_unavailable_shows_a_notice_and_local_commands_keep_working() {
             1
         );
     }
+}
+
+#[test]
+fn floating_logo_status_tracks_commands_dictation_and_stop() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+
+    let actions = rig.hotkey();
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Io(IoRequest::Status(State::Listening))))
+    );
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+
+    let actions = rig.say("etiquetas");
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let (generation, scan) = scan_of(&actions);
+    let actions = rig.scanned(generation, scan, &[label(1, Target::Point)]);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let done = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::X11(X11Request::ShowLabels { id, .. }) => Some(*id),
+            _ => None,
+        })
+        .expect("ShowLabels id");
+    let now = rig.now;
+    rig.send(Event::X11(X11Event::Done { id: done, at: now }));
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+
+    let actions = rig.say("dictado");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Stt(SttRequest::StartDictation { .. })))
+    );
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Dictating);
+    let generation = rig.generation.current();
+    let actions = rig.audio(generation);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Io(IoRequest::Transcribe { .. })))
+    );
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let actions = rig.transcribed(generation, Some("hola"));
+    let done = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::X11(X11Request::Perform { id, .. }) => Some(*id),
+            _ => None,
+        })
+        .expect("typing perform id");
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let now = rig.now;
+    rig.send(Event::X11(X11Event::Done { id: done, at: now }));
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+
+    let actions = rig.say("dictado");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Stt(SttRequest::StartDictation { .. })))
+    );
+    let generation = rig.generation.current();
+    rig.audio(generation);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let actions = rig.send(Event::X11(X11Event::Stop));
+    assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+    assert!(actions.contains(&Action::Io(IoRequest::Cancel)));
+    assert_eq!(rig.core.state(), State::Idle);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+
+    let actions = rig.send(Event::X11(X11Event::Stop));
+    assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
 }

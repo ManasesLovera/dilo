@@ -17,6 +17,7 @@ use crate::labels::Rect;
 
 pub mod input;
 pub mod overlay;
+pub mod widget;
 
 const KEYSYM_SPACE: u32 = 0x0020;
 const KEYSYM_SUPER_L: u32 = 0xffeb;

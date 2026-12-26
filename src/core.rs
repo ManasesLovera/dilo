@@ -20,6 +20,7 @@ use crate::{
         Spoken, SttEvent, SttRequest, X11Event, X11Request,
     },
     metrics::CommandId,
+    widget::WidgetStatus,
 };
 
 /// The cancellation counter shared by all threads. Work from an older generation must
@@ -78,6 +79,8 @@ pub struct Core {
     scan_pending: bool,
     /// Command waiting for the latest scan, so it can be settled if dropped.
     scan_id: Option<CommandId>,
+    /// A command or cloud transcription is running.
+    working: bool,
 }
 
 impl Core {
@@ -104,11 +107,29 @@ impl Core {
             scans: 0,
             scan_pending: false,
             scan_id: None,
+            working: false,
         }
     }
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// What the floating logo shows right now.
+    pub fn widget_status(&self) -> WidgetStatus {
+        if self.working {
+            WidgetStatus::Working
+        } else {
+            match self.state {
+                State::Idle => WidgetStatus::Idle,
+                State::Listening => WidgetStatus::Listening,
+                State::Dictating => WidgetStatus::Dictating,
+            }
+        }
+    }
+
+    pub fn is_working(&self) -> bool {
+        self.working
     }
 
     /// When the loop must send [`Event::Tick`], if ever.
@@ -126,14 +147,16 @@ impl Core {
             self.set_state(State::Idle, now, &mut out);
         }
         match event {
-            Event::Tick
-            | Event::X11(X11Event::Done { .. })
-            | Event::X11(X11Event::Cancelled { .. }) => {}
+            Event::Tick => {}
+            Event::X11(X11Event::Done { .. } | X11Event::Cancelled { .. }) => {
+                self.working = false;
+            }
             Event::Stt(event) => self.stt(event, now, &mut out),
             Event::X11(X11Event::Hotkey) => match self.state {
                 State::Idle => self.set_state(State::Listening, now, &mut out),
                 State::Listening | State::Dictating => self.cancel(now, &mut out),
             },
+            Event::X11(X11Event::Stop) => self.cancel(now, &mut out),
             // The typed box is modal UI: opening it activates listening without
             // toggling, and cancelling it stops everything and returns to idle.
             Event::X11(X11Event::TypedBox { open: true }) => {
@@ -184,6 +207,7 @@ impl Core {
             Event::Io(IoEvent::HerdrDone { id, generation, ok }) => {
                 if self.generation.is_current(generation) {
                     if ok {
+                        self.working = false;
                         out.push(Action::Finished {
                             id,
                             outcome: Outcome::Executed("tab"),
@@ -215,6 +239,7 @@ impl Core {
                         self.labels = labels;
                         self.overlay_visible = false;
                         self.labels_deadline = None;
+                        self.working = false;
                         let numbers = self.labels.iter().map(|label| label.number).collect();
                         out.push(Action::Stt(SttRequest::SetLabels(numbers)));
                         out.push(Action::Finished {
@@ -242,6 +267,9 @@ impl Core {
                     };
                     self.labels = labels;
                     self.overlay_visible = !self.labels.is_empty() || notice.is_some();
+                    if !self.overlay_visible {
+                        self.working = false;
+                    }
                     let numbers = self.labels.iter().map(|label| label.number).collect();
                     out.push(Action::X11(X11Request::ShowLabels {
                         id,
@@ -265,9 +293,13 @@ impl Core {
             }) => {
                 if self.dictating(generation) {
                     let window = self.dictation_window;
+                    self.working = false;
                     self.set_state(self.after_dictation, now, &mut out);
                     out.push(match text.and_then(|text| command::typable(&text.0)) {
-                        Some(text) => perform(id, generation, Input::TypeInWindow { text, window }),
+                        Some(text) => {
+                            self.working = true;
+                            perform(id, generation, Input::TypeInWindow { text, window })
+                        }
                         None => rejected(id, Rejection::DictationFailed),
                     });
                 }
@@ -279,6 +311,7 @@ impl Core {
             }
             Event::Io(IoEvent::BrowserActivated { id, generation, ok }) => {
                 if self.generation.is_current(generation) {
+                    self.working = false;
                     out.push(if ok {
                         Action::Finished {
                             id,
@@ -361,6 +394,7 @@ impl Core {
                 times: _,
             } => {
                 if self.dictating(generation) {
+                    self.working = true;
                     out.push(Action::Parsed {
                         id,
                         kind: "dictation_audio",
@@ -374,6 +408,7 @@ impl Core {
             }
             SttEvent::DictationFailed { generation } => {
                 if self.dictating(generation) {
+                    self.working = false;
                     self.set_state(self.after_dictation, now, out);
                 }
             }
@@ -416,6 +451,7 @@ impl Core {
     fn run(&mut self, id: CommandId, command: Command, now: Instant, out: &mut Vec<Action>) {
         let generation = self.generation.current();
         out.push(parsed(id, &command));
+        let mut works = true;
         let input = match command {
             Command::Labels => {
                 self.forget_labels(out);
@@ -479,6 +515,7 @@ impl Core {
                     Command::Scroll(scroll) => Some(Input::Scroll(scroll)),
                     Command::Tab(tab) => Some(Input::Tab(tab)),
                     Command::Open(alias) => {
+                        works = false;
                         if let Some(argv) = self.apps.get(&alias) {
                             out.push(Action::Io(IoRequest::Open {
                                 id,
@@ -489,6 +526,7 @@ impl Core {
                         None
                     }
                     Command::Dictation => {
+                        self.working = false;
                         self.after_dictation = self.state;
                         self.dictation_window = self.window.as_ref().map(|window| window.window);
                         self.set_state(State::Dictating, now, out);
@@ -500,12 +538,16 @@ impl Core {
                 }
             }
         };
+        if works {
+            self.working = true;
+        }
         out.extend(input.map(|input| perform(id, generation, input)));
         // Restarts the timeout if listening; an idle core stays idle.
         self.set_state(self.state, now, out);
     }
 
     fn cancel(&mut self, now: Instant, out: &mut Vec<Action>) {
+        self.working = false;
         self.generation.cancel();
         self.labels.clear();
         self.overlay_visible = false;
@@ -520,6 +562,7 @@ impl Core {
 
     /// Leaves dictation with a fixed notice; local commands keep working.
     fn dictation_unavailable(&mut self, notice: Notice, now: Instant, out: &mut Vec<Action>) {
+        self.working = false;
         self.generation.cancel();
         self.abandon_scan(out);
         self.labels.clear();
