@@ -65,10 +65,10 @@ gsettings --schemadir "$SCHEMAS" set org.gnome.shell.extensions.dilo hotkey '<Co
 
 The change applies at once. A shortcut that GNOME uses for anything other than switching
 the input source is not taken over, so the hotkey then does not work. For example,
-`<Super>d` shows the desktop by default. To see whether one is in use:
+`<Super>l` locks the screen by default. To see whether one is in use:
 
 ```bash
-gsettings list-recursively | grep -i '<Super>d'
+gsettings list-recursively | grep -i '<Super>l'
 ```
 
 ## Limits of typing
