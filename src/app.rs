@@ -1,4 +1,4 @@
-//! The running application: X11, IO, STT and audio threads, the core event loop,
+//! The running application: desktop, IO, STT and audio threads, the core event loop,
 //! the typed-command socket, the tray and clean shutdown.
 
 use std::{
@@ -24,27 +24,19 @@ use tokio::{
     net::UnixListener as TokioUnixListener,
     sync::{mpsc as tokio_mpsc, oneshot},
 };
-use x11rb::{
-    CURRENT_TIME,
-    connection::Connection as _,
-    protocol::{
-        Event,
-        xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, GrabMode, GrabStatus},
-    },
-};
 
 use crate::{
     audio::{Capture, Status as AudioStatus},
+    backend::{Backend, Events, Link, Session},
     browser,
-    command::Tab,
-    config::{Chord, Config},
+    config::Config,
     core::{Core, Generation},
     herdr,
     ipc::{self, Reply, Request},
     labels::{Label, Target, atspi::AtspiScanner, grid},
     messages::{
-        Action, ActiveWindowInfo, Event as CoreEvent, Input, IoEvent, IoRequest, Notice, Outcome,
-        Spoken, SttEvent, SttRequest, X11Event, X11Request,
+        Action, DesktopEvent, DesktopRequest, Event as CoreEvent, Incoming, IoEvent, IoRequest,
+        Notice, Outcome, Spoken, SttEvent, SttRequest,
     },
     metrics::{CommandId, Metrics, Step},
     stt::{
@@ -52,20 +44,7 @@ use crate::{
         openrouter::{OpenRouterClient, OpenRouterConfig, OpenRouterError},
     },
     tray,
-    typed::{self, KeyLayout},
-    x11::{
-        self, X11,
-        input::Input as X11Input,
-        overlay::Overlay,
-        widget::{FloatingLogo, WidgetClick},
-    },
 };
-
-/// Why the event loop woke up.
-enum Incoming {
-    Core(CoreEvent),
-    Quit,
-}
 
 /// A pending typed command, for client replies and after-the-fact outcomes.
 struct Pending {
@@ -95,6 +74,7 @@ pub fn run(config: Config) -> ExitCode {
 }
 
 fn run_inner(config: Config) -> Result<(), String> {
+    let backend = Backend::for_session(&Session::from_env())?;
     let runtime_dir = ipc::runtime_dir().map_err(|error| error.to_string())?;
     let listener = ipc::bind_command_socket(&runtime_dir).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AddrInUse {
@@ -117,41 +97,36 @@ fn run_inner(config: Config) -> Result<(), String> {
         }
     };
 
-    // The runtime handles SIGINT/SIGTERM and restores the keyboard map when the
-    // X11 thread drops its Input.
-    x11::input::defer_signal_exit();
-
     let generation = Generation::default();
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>();
-    let (x11_tx, x11_rx) = mpsc::channel::<X11Request>();
+    let (desktop_tx, desktop_rx) = mpsc::channel::<DesktopRequest>();
     let (io_tx, io_rx) = tokio_mpsc::unbounded_channel::<IoRequest>();
     let (stt_tx, stt_rx) = mpsc::channel::<SttRequest>();
 
-    let (x11_ready_tx, x11_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-    let x11_incoming = incoming_tx.clone();
-    let x11_generation = generation.clone();
-    let x11_config = config.clone();
-    let x11_handle = thread::Builder::new()
-        .name("dilo-x11".into())
-        .spawn(move || {
-            x11_thread(
-                x11_rx,
-                x11_incoming,
-                x11_generation,
-                x11_config,
-                x11_ready_tx,
-            );
-        })
-        .map_err(|error| format!("cannot spawn X11 thread: {error}"))?;
-    match x11_ready_rx.recv() {
+    let (desktop_ready_tx, desktop_ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let link = Link {
+        requests: desktop_rx,
+        events: Events::new(incoming_tx.clone()),
+        generation: generation.clone(),
+        config: config.clone(),
+        ready: desktop_ready_tx,
+    };
+    let desktop_handle = thread::Builder::new()
+        .name(backend.thread_name().into())
+        .spawn(move || backend.run(link))
+        .map_err(|error| format!("cannot spawn {} thread: {error}", backend.name()))?;
+    match desktop_ready_rx.recv() {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            let _ = x11_handle.join();
+            let _ = desktop_handle.join();
             return Err(error);
         }
         Err(_) => {
-            let _ = x11_handle.join();
-            return Err("X11 thread stopped before it was ready".into());
+            let _ = desktop_handle.join();
+            return Err(format!(
+                "{} thread stopped before it was ready",
+                backend.name()
+            ));
         }
     }
 
@@ -203,15 +178,15 @@ fn run_inner(config: Config) -> Result<(), String> {
     match io_ready_rx.recv() {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            drop(x11_tx);
-            let _ = x11_handle.join();
+            drop(desktop_tx);
+            let _ = desktop_handle.join();
             let _ = io_handle.join();
             let _ = browser_handle.join();
             return Err(error);
         }
         Err(_) => {
-            drop(x11_tx);
-            let _ = x11_handle.join();
+            drop(desktop_tx);
+            let _ = desktop_handle.join();
             let _ = io_handle.join();
             let _ = browser_handle.join();
             return Err("IO thread stopped before it was ready".into());
@@ -301,10 +276,10 @@ fn run_inner(config: Config) -> Result<(), String> {
                 }
             }
             CoreEvent::Io(IoEvent::Typed { id, .. })
-            | CoreEvent::X11(X11Event::Typed { id, .. }) => {
+            | CoreEvent::Desktop(DesktopEvent::Typed { id, .. }) => {
                 metrics.set_engine(*id, "typed");
             }
-            CoreEvent::X11(X11Event::Done { id, at }) => {
+            CoreEvent::Desktop(DesktopEvent::Done { id, at }) => {
                 metrics.mark(*id, Step::Visible, *at);
                 if let Some(finished) = pending.remove(id) {
                     let outcome = finished.outcome.unwrap_or(Outcome::Executed(finished.kind));
@@ -312,7 +287,7 @@ fn run_inner(config: Config) -> Result<(), String> {
                     send_complete(&io_tx, *id, outcome);
                 }
             }
-            CoreEvent::X11(X11Event::Cancelled { id }) if pending.remove(id).is_some() => {
+            CoreEvent::Desktop(DesktopEvent::Cancelled { id }) if pending.remove(id).is_some() => {
                 metrics.set_result(*id, "cancelled");
                 send_complete(&io_tx, *id, Outcome::Cancelled);
             }
@@ -321,7 +296,7 @@ fn run_inner(config: Config) -> Result<(), String> {
         let actions = core.handle(event, now);
         route_actions(
             actions,
-            &x11_tx,
+            &desktop_tx,
             &io_tx,
             &stt_tx,
             &incoming_tx,
@@ -331,14 +306,14 @@ fn run_inner(config: Config) -> Result<(), String> {
         let next_widget_status = core.widget_status();
         if next_widget_status != widget_status {
             widget_status = next_widget_status;
-            let _ = x11_tx.send(X11Request::WidgetStatus(widget_status));
+            let _ = desktop_tx.send(DesktopRequest::WidgetStatus(widget_status));
         }
     }
 
-    drop(x11_tx);
+    drop(desktop_tx);
     drop(io_tx);
     drop(stt_tx);
-    let _ = x11_handle.join();
+    let _ = desktop_handle.join();
     let _ = io_handle.join();
     let _ = browser_handle.join();
     let _ = stt_handle.join();
@@ -354,7 +329,7 @@ fn run_inner(config: Config) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 fn route_actions(
     actions: Vec<Action>,
-    x11_tx: &Sender<X11Request>,
+    desktop_tx: &Sender<DesktopRequest>,
     io_tx: &tokio_mpsc::UnboundedSender<IoRequest>,
     stt_tx: &Sender<SttRequest>,
     incoming_tx: &Sender<Incoming>,
@@ -405,9 +380,9 @@ fn route_actions(
                     send_complete(io_tx, id, outcome);
                 }
             }
-            Action::X11(request) => {
+            Action::Desktop(request) => {
                 match &request {
-                    X11Request::ShowLabels {
+                    DesktopRequest::ShowLabels {
                         id, labels, notice, ..
                     } => {
                         if let Some(notice) = *notice
@@ -443,7 +418,7 @@ fn route_actions(
                             })
                             .outcome = Some(outcome);
                     }
-                    X11Request::Perform { id, .. } => {
+                    DesktopRequest::Perform { id, .. } => {
                         metrics.mark(*id, Step::ActionSent, now);
                         let kind = pending.get(id).map_or("unknown", |item| item.kind);
                         let outcome = if kind == "click" {
@@ -459,13 +434,13 @@ fn route_actions(
                             })
                             .outcome = Some(outcome);
                     }
-                    X11Request::OpenBox { id, .. } => {
+                    DesktopRequest::OpenBox { id, .. } => {
                         metrics.mark(*id, Step::ActionSent, now);
                     }
-                    X11Request::HideLabels => {}
-                    X11Request::WidgetStatus(_) => {}
+                    DesktopRequest::HideLabels => {}
+                    DesktopRequest::WidgetStatus(_) => {}
                 }
-                let _ = x11_tx.send(request);
+                let _ = desktop_tx.send(request);
             }
             Action::Io(request) => {
                 match &request {
@@ -1498,674 +1473,6 @@ fn io_thread(
             handle.abort();
         }
     });
-}
-
-// ---------------------------------------------------------------------------
-// X11 thread
-
-struct X11Ui {
-    active_window: x11rb::protocol::xproto::Window,
-    active_class: String,
-    last_labels: Vec<Label>,
-    last_notice: Option<Notice>,
-    box_open: bool,
-    box_text: String,
-    box_grab_time: u32,
-    layout: Option<KeyLayout>,
-}
-
-fn x11_thread(
-    requests: mpsc::Receiver<X11Request>,
-    incoming: Sender<Incoming>,
-    generation: Generation,
-    config: Config,
-    ready: SyncSender<Result<(), String>>,
-) {
-    let x = match X11::connect() {
-        Ok(x) => x,
-        Err(error) => {
-            let _ = ready.send(Err(error.to_string()));
-            return;
-        }
-    };
-    let overlay = match Overlay::new(&x) {
-        Ok(overlay) => overlay,
-        Err(error) => {
-            let _ = ready.send(Err(error.to_string()));
-            return;
-        }
-    };
-    let widget = if config.floating_logo {
-        match FloatingLogo::new(&x, config.floating_logo_scale, config.primary_language) {
-            Ok(widget) => Some(widget),
-            Err(error) => {
-                let _ = ready.send(Err(error.to_string()));
-                return;
-            }
-        }
-    } else {
-        None
-    };
-    let input = X11Input::new(&x);
-    let active_atom = match x.conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
-        Ok(cookie) => match cookie.reply() {
-            Ok(reply) => reply.atom,
-            Err(error) => {
-                let _ = ready.send(Err(format!("X11 atom: {error}")));
-                return;
-            }
-        },
-        Err(error) => {
-            let _ = ready.send(Err(format!("X11 atom: {error}")));
-            return;
-        }
-    };
-    let root_events = x.conn.change_window_attributes(
-        x.root,
-        &ChangeWindowAttributesAux::new()
-            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
-    );
-    let root_events = match root_events {
-        Ok(cookie) => cookie.check().map_err(|error| error.to_string()),
-        Err(error) => Err(error.to_string()),
-    };
-    if let Err(error) = root_events {
-        let _ = ready.send(Err(format!("X11 root events: {error}")));
-        return;
-    }
-
-    let mut ui = X11Ui {
-        active_window: x.root,
-        active_class: String::new(),
-        last_labels: Vec::new(),
-        last_notice: None,
-        box_open: false,
-        box_text: String::new(),
-        box_grab_time: 0,
-        layout: None,
-    };
-    refresh_active(&x, &mut ui, &incoming, false);
-    let _ = ready.send(Ok(()));
-
-    // Wake every millisecond while handling input, then back off to 10 ms when idle
-    // so the polling loop does not spend measurable CPU during silence.
-    let mut idle = 0u32;
-    loop {
-        let mut worked = false;
-        loop {
-            match requests.try_recv() {
-                Ok(request) => {
-                    worked = true;
-                    handle_x11_request(
-                        &x,
-                        &overlay,
-                        widget.as_ref(),
-                        &input,
-                        &config,
-                        &mut ui,
-                        request,
-                        &generation,
-                        &incoming,
-                    );
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return,
-            }
-        }
-        loop {
-            match x.poll_event() {
-                Ok(Some(event)) => {
-                    worked = true;
-                    let _ = handle_x11_event(
-                        &x,
-                        &overlay,
-                        widget.as_ref(),
-                        &mut ui,
-                        event,
-                        active_atom,
-                        &incoming,
-                    );
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    let _ = incoming.send(Incoming::Quit);
-                    return;
-                }
-            }
-        }
-        if worked {
-            idle = 0;
-            thread::sleep(Duration::from_millis(1));
-        } else if idle < 4 {
-            idle += 1;
-            thread::sleep(Duration::from_millis(1));
-        } else {
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-fn window_context(x: &X11) -> (ActiveWindowInfo, x11rb::protocol::xproto::Window) {
-    let id = x11::active_window(&x.conn, x.root).unwrap_or(x.root);
-    if id != x.root
-        && let Ok(info) = x.window_info(id)
-    {
-        let pid = x.window_pid(id).ok().flatten().unwrap_or(0);
-        return (
-            ActiveWindowInfo {
-                pid,
-                class: info.class,
-                geometry: info.geometry,
-                window: u64::from(id),
-            },
-            id,
-        );
-    }
-    let geometry = x
-        .monitors()
-        .ok()
-        .and_then(|monitors| {
-            monitors
-                .iter()
-                .find(|monitor| monitor.primary)
-                .or_else(|| monitors.first())
-                .map(|monitor| monitor.geometry)
-        })
-        .or_else(|| x.root_geometry().ok())
-        .unwrap_or_default();
-    (
-        ActiveWindowInfo {
-            pid: 0,
-            class: String::new(),
-            geometry,
-            window: u64::from(x.root),
-        },
-        x.root,
-    )
-}
-
-fn refresh_active(x: &X11, ui: &mut X11Ui, incoming: &Sender<Incoming>, notify: bool) {
-    let (info, id) = window_context(x);
-    if id != x.root
-        && let Ok(cookie) = x.conn.change_window_attributes(
-            id,
-            &ChangeWindowAttributesAux::new()
-                .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::BUTTON_PRESS),
-        )
-    {
-        let _ = cookie.check();
-    }
-    if id != ui.active_window || info.class != ui.active_class {
-        ui.active_window = id;
-        ui.active_class = info.class.clone();
-    }
-    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::ActiveWindow(info))));
-    if notify {
-        let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::WindowChanged)));
-    }
-}
-
-fn load_layout(x: &X11) -> Option<KeyLayout> {
-    let setup = x.conn.setup();
-    let count = setup.max_keycode - setup.min_keycode + 1;
-    let reply = x
-        .conn
-        .get_keyboard_mapping(setup.min_keycode, count)
-        .ok()?
-        .reply()
-        .ok()?;
-    Some(KeyLayout::new(
-        setup.min_keycode,
-        reply.keysyms_per_keycode,
-        reply.keysyms,
-    ))
-}
-
-fn open_box(x: &X11, overlay: &Overlay, ui: &mut X11Ui, time: u32) -> bool {
-    let grab = |time: u32| {
-        x.conn
-            .grab_keyboard(false, x.root, time, GrabMode::ASYNC, GrabMode::ASYNC)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .is_some_and(|reply| reply.status == GrabStatus::SUCCESS)
-    };
-    // A real timestamp lets the matching ungrab succeed later. CurrentTime is
-    // only a fallback, but then the server records its own grab time.
-    let mut grab_time = time;
-    let mut grabbed = grab(time);
-    if !grabbed && time != CURRENT_TIME {
-        grab_time = CURRENT_TIME;
-        grabbed = grab(CURRENT_TIME);
-    }
-    if !grabbed {
-        return false;
-    }
-    ui.box_grab_time = grab_time;
-    ui.box_open = true;
-    ui.box_text.clear();
-    ui.layout = load_layout(x);
-    let _ = overlay.raise();
-    let _ = overlay.draw_box("");
-    true
-}
-
-fn close_box(x: &X11, overlay: &Overlay, ui: &mut X11Ui, restore: bool, time: u32) {
-    if ui.box_open {
-        let ungrab_time = if time == CURRENT_TIME {
-            ui.box_grab_time
-        } else {
-            time
-        };
-        let _ = x.conn.ungrab_keyboard(ungrab_time);
-        let _ = x.conn.flush();
-        ui.box_open = false;
-        ui.box_text.clear();
-        ui.box_grab_time = 0;
-        ui.layout = None;
-    }
-    if restore && (!ui.last_labels.is_empty() || ui.last_notice.is_some()) {
-        let _ = overlay.draw(&ui.last_labels, ui.last_notice.map(Notice::text));
-    } else {
-        let _ = overlay.clear();
-        if !restore {
-            ui.last_labels.clear();
-            ui.last_notice = None;
-        }
-    }
-}
-
-fn overlay_has_content(ui: &X11Ui) -> bool {
-    ui.box_open || !ui.last_labels.is_empty() || ui.last_notice.is_some()
-}
-
-/// Keeps the logo above apps and labels/the typed box above the logo.
-fn restack(overlay: &Overlay, widget: Option<&FloatingLogo<'_>>, ui: &X11Ui) {
-    if let Some(widget) = widget {
-        let _ = widget.raise();
-    }
-    if overlay_has_content(ui) {
-        let _ = overlay.raise();
-    }
-}
-
-fn handle_x11_event(
-    x: &X11,
-    overlay: &Overlay,
-    widget: Option<&FloatingLogo<'_>>,
-    ui: &mut X11Ui,
-    event: Event,
-    active_atom: u32,
-    incoming: &Sender<Incoming>,
-) -> x11::Result<()> {
-    match &event {
-        Event::Expose(expose)
-            if widget.is_some_and(|widget| expose.window == widget.window())
-                && expose.count == 0 =>
-        {
-            if let Some(widget) = widget {
-                let _ = widget.handle_event(&event);
-            }
-        }
-        Event::Expose(expose) if expose.window == overlay.window() && expose.count == 0 => {
-            let _ = overlay.handle_event(&event);
-        }
-        Event::ButtonPress(button)
-            if widget.is_some_and(|widget| button.event == widget.window()) =>
-        {
-            if button.detail == 1
-                && let Some(action) = widget.and_then(|widget| {
-                    widget.click_at(i32::from(button.event_x), i32::from(button.event_y))
-                })
-            {
-                let event = match action {
-                    WidgetClick::Hotkey => X11Event::Hotkey,
-                    WidgetClick::Stop => X11Event::Stop,
-                };
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(event)));
-            }
-        }
-        Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
-            if let Some(widget) = widget {
-                let _ = widget.reposition();
-            }
-            restack(overlay, widget, ui);
-        }
-        Event::KeyPress(key) => {
-            if x.is_hotkey(&event) {
-                // Super+Space toggles voice listening; the typed box opens with
-                // `dilo box`.
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Hotkey)));
-                return Ok(());
-            }
-            if !ui.box_open {
-                return Ok(());
-            }
-            if ui.layout.is_none() {
-                ui.layout = load_layout(x);
-            }
-            let action = match &ui.layout {
-                Some(layout) => layout.action(key.detail, u16::from(key.state)),
-                None => typed::KeyAction::Ignore,
-            };
-            match action {
-                typed::KeyAction::Enter => {
-                    let text = std::mem::take(&mut ui.box_text);
-                    close_box(x, overlay, ui, true, key.time);
-                    restack(overlay, widget, ui);
-                    if !text.trim().is_empty() {
-                        let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Typed {
-                            id: CommandId::next(),
-                            text: Spoken(text),
-                        })));
-                    }
-                }
-                typed::KeyAction::Escape => {
-                    close_box(x, overlay, ui, false, key.time);
-                    restack(overlay, widget, ui);
-                    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::TypedBox {
-                        open: false,
-                    })));
-                }
-                action => {
-                    if typed::apply(&mut ui.box_text, action) {
-                        let _ = overlay.draw_box(&ui.box_text);
-                    }
-                }
-            }
-        }
-        Event::PropertyNotify(property)
-            if property.window == x.root && property.atom == active_atom =>
-        {
-            refresh_active(x, ui, incoming, true);
-            restack(overlay, widget, ui);
-        }
-        Event::ConfigureNotify(configure) if configure.window == ui.active_window => {
-            refresh_active(x, ui, incoming, true);
-            restack(overlay, widget, ui);
-        }
-        Event::MapNotify(map)
-            if map.event == x.root
-                && widget.is_some_and(|widget| {
-                    map.window != widget.window() && map.window != overlay.window()
-                }) =>
-        {
-            restack(overlay, widget, ui);
-        }
-        Event::ButtonPress(button) if button.event == ui.active_window => {
-            let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::WindowChanged)));
-            restack(overlay, widget, ui);
-        }
-        Event::DestroyNotify(destroy) if destroy.window == ui.active_window => {
-            refresh_active(x, ui, incoming, true);
-            restack(overlay, widget, ui);
-        }
-        Event::MappingNotify(_) if ui.box_open => {
-            ui.layout = load_layout(x);
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-enum PerformOutcome {
-    Done,
-    Cancelled,
-    Failed(String),
-    /// The active terminal runs herdr; the tab action belongs to herdr.
-    UseHerdr(Tab),
-    /// The terminal may run herdr, so the action was skipped with a notice.
-    Notice(Notice),
-}
-
-fn chord_names(chord: &Chord) -> Vec<String> {
-    let mut names = Vec::new();
-    if chord.ctrl {
-        names.push("Control_L".into());
-    }
-    if chord.shift {
-        names.push("Shift_L".into());
-    }
-    if chord.alt {
-        names.push("Alt_L".into());
-    }
-    if chord.logo {
-        names.push("Super_L".into());
-    }
-    names.push(chord.key.clone());
-    names
-}
-
-/// Runs synthetic pointer input at a root position, temporarily clearing the
-/// widget's input region when that position is over it so the app below gets it.
-fn input_through_widget(
-    widget: Option<&FloatingLogo<'_>>,
-    x: i32,
-    y: i32,
-    action: impl FnOnce() -> x11::Result<()>,
-) -> x11::Result<()> {
-    let Some(widget) = widget.filter(|widget| widget.covers_screen_point(x, y)) else {
-        return action();
-    };
-    if let Err(error) = widget.suspend_input() {
-        let _ = widget.restore_input();
-        return Err(error);
-    }
-    let performed = action();
-    // XTEST queues pointer events asynchronously; keep the widget's input
-    // region empty until the server has routed them to the app below.
-    if performed.is_ok() {
-        thread::sleep(Duration::from_millis(25));
-    }
-    let restored = widget.restore_input();
-    match (performed, restored) {
-        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn perform_input(
-    input: &X11Input,
-    config: &Config,
-    ui: &X11Ui,
-    widget: Option<&FloatingLogo<'_>>,
-    active: &ActiveWindowInfo,
-    generation: &Generation,
-    request_generation: u64,
-    action: &Input,
-) -> PerformOutcome {
-    let result = match action {
-        Input::Click { x: px, y: py } => {
-            input_through_widget(widget, *px, *py, || input.click(*px, *py, 1))
-        }
-        Input::Press(key) => input.command_key(*key),
-        Input::Scroll(scroll) => match input.pointer_position() {
-            Ok((x, y)) => input_through_widget(widget, x, y, || input.scroll(*scroll)),
-            Err(error) => Err(error),
-        },
-        Input::Type(text) => {
-            return match input.type_text(&text.0, generation, request_generation, ui.active_window)
-            {
-                Ok(true) => PerformOutcome::Done,
-                Ok(false) => PerformOutcome::Cancelled,
-                Err(error) => PerformOutcome::Failed(error.to_string()),
-            };
-        }
-        Input::TypeInWindow { text, window } => {
-            let expected = window
-                .and_then(|window| u32::try_from(window).ok())
-                .unwrap_or(ui.active_window);
-            return match input.type_text(&text.0, generation, request_generation, expected) {
-                Ok(true) => PerformOutcome::Done,
-                Ok(false) => PerformOutcome::Cancelled,
-                Err(error) => PerformOutcome::Failed(error.to_string()),
-            };
-        }
-        Input::DeleteWord => {
-            let chord = chord_names(&config.keys_for(&active.class).delete_word);
-            let names: Vec<&str> = chord.iter().map(String::as_str).collect();
-            input.chord(&names)
-        }
-        Input::Tab(tab) => {
-            if crate::core::is_terminal_class(&active.class) {
-                match herdr::detect(active.pid) {
-                    herdr::Presence::Active => return PerformOutcome::UseHerdr(*tab),
-                    herdr::Presence::Uncertain => {
-                        return PerformOutcome::Notice(Notice::HerdrUncertain);
-                    }
-                    herdr::Presence::Absent => {}
-                }
-            }
-            let keys = config.keys_for(&active.class);
-            let chord = match tab {
-                Tab::Next => &keys.next_tab,
-                Tab::Previous => &keys.previous_tab,
-                Tab::Close => &keys.close_tab,
-            };
-            let chord = chord_names(chord);
-            let names: Vec<&str> = chord.iter().map(String::as_str).collect();
-            input.chord(&names)
-        }
-    };
-    match result {
-        Ok(()) => PerformOutcome::Done,
-        Err(error) => PerformOutcome::Failed(error.to_string()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_x11_request(
-    x: &X11,
-    overlay: &Overlay,
-    widget: Option<&FloatingLogo<'_>>,
-    input: &X11Input,
-    config: &Config,
-    ui: &mut X11Ui,
-    request: X11Request,
-    generation: &Generation,
-    incoming: &Sender<Incoming>,
-) {
-    match request {
-        X11Request::ShowLabels {
-            id,
-            generation: request_generation,
-            labels,
-            notice,
-        } => {
-            if !generation.is_current(request_generation) {
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
-                return;
-            }
-            let _ = overlay.raise();
-            let drawn = overlay.draw(&labels, notice.map(Notice::text));
-            if ui.box_open {
-                let _ = overlay.draw_box(&ui.box_text);
-            }
-            if drawn.is_ok() {
-                ui.last_labels = labels;
-                ui.last_notice = notice;
-                restack(overlay, widget, ui);
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Done {
-                    id,
-                    at: Instant::now(),
-                })));
-            } else {
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
-            }
-        }
-        X11Request::HideLabels => {
-            if ui.box_open {
-                let time = ui.box_grab_time;
-                close_box(x, overlay, ui, false, time);
-            }
-            ui.last_labels.clear();
-            ui.last_notice = None;
-            let _ = overlay.clear();
-            restack(overlay, widget, ui);
-        }
-        X11Request::OpenBox {
-            id,
-            generation: request_generation,
-        } => {
-            if !generation.is_current(request_generation) {
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
-                return;
-            }
-            if ui.box_open || open_box(x, overlay, ui, CURRENT_TIME) {
-                restack(overlay, widget, ui);
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Done {
-                    id,
-                    at: Instant::now(),
-                })));
-            } else {
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
-            }
-        }
-        X11Request::Perform {
-            id,
-            generation: request_generation,
-            input: action,
-        } => {
-            if !generation.is_current(request_generation) {
-                let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
-                return;
-            }
-            // Read the active window now, not from the last event, so herdr detection
-            // and the key map belong to the window that has focus at this moment.
-            let (active, _) = window_context(x);
-            match perform_input(
-                input,
-                config,
-                ui,
-                widget,
-                &active,
-                generation,
-                request_generation,
-                &action,
-            ) {
-                PerformOutcome::Done => {
-                    // Confirm the X server has processed the action before timing it.
-                    if let Ok(cookie) = x.conn.get_input_focus() {
-                        let _ = cookie.reply();
-                    }
-                    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Done {
-                        id,
-                        at: Instant::now(),
-                    })));
-                }
-                PerformOutcome::Cancelled => {
-                    let _ =
-                        incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
-                }
-                PerformOutcome::Failed(error) => {
-                    eprintln!("dilo: input failed: {error}");
-                    let _ =
-                        incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Cancelled { id })));
-                }
-                PerformOutcome::UseHerdr(tab) => {
-                    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::UseHerdr {
-                        id,
-                        generation: request_generation,
-                        tab,
-                    })));
-                }
-                PerformOutcome::Notice(notice) => {
-                    let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Notice {
-                        id,
-                        generation: request_generation,
-                        notice,
-                    })));
-                }
-            }
-        }
-        X11Request::WidgetStatus(status) => {
-            if let Some(widget) = widget
-                && widget.set_status(status).is_ok()
-            {
-                restack(overlay, Some(widget), ui);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -16,8 +16,8 @@ use crate::{
     config::Config,
     labels::{Label, Target, grid},
     messages::{
-        Action, ActiveWindowInfo, Event, Input, IoEvent, IoRequest, Notice, Outcome, Rejection,
-        Spoken, SttEvent, SttRequest, X11Event, X11Request,
+        Action, ActiveWindowInfo, DesktopEvent, DesktopRequest, Event, Input, IoEvent, IoRequest,
+        Notice, Outcome, Rejection, Spoken, SttEvent, SttRequest,
     },
     metrics::CommandId,
     widget::WidgetStatus,
@@ -67,10 +67,10 @@ pub struct Core {
     speaking: bool,
     /// The state to return to when dictation ends.
     after_dictation: State,
-    /// The X11 window focused when dictation started; text is typed only there.
+    /// The window focused when dictation started; text is typed only there.
     dictation_window: Option<u64>,
     labels: Vec<Label>,
-    /// The active window, sent by the X11 thread, for scans and grid fallback.
+    /// The active window, sent by the desktop backend, for scans and grid fallback.
     window: Option<ActiveWindowInfo>,
     /// Whether the overlay currently shows labels or a notice.
     overlay_visible: bool,
@@ -165,31 +165,30 @@ impl Core {
         }
         match event {
             Event::Tick => {}
-            Event::X11(X11Event::Done { id, .. } | X11Event::Cancelled { id }) => {
+            Event::Desktop(DesktopEvent::Done { id, .. } | DesktopEvent::Cancelled { id }) => {
                 self.finish_working(id);
             }
             Event::Stt(event) => self.stt(event, now, &mut out),
-            Event::X11(X11Event::Hotkey) => match self.state {
+            Event::Desktop(DesktopEvent::Hotkey) => match self.state {
                 State::Idle => self.set_state(State::Listening, now, &mut out),
                 State::Listening | State::Dictating => self.cancel(now, &mut out),
             },
-            Event::X11(X11Event::Stop) => self.cancel(now, &mut out),
+            Event::Desktop(DesktopEvent::Stop) => self.cancel(now, &mut out),
             // The typed box is modal UI: opening it activates listening without
             // toggling, and cancelling it stops everything and returns to idle.
-            Event::X11(X11Event::TypedBox { open: true }) => {
+            Event::Desktop(DesktopEvent::TypedBox { open: true }) => {
                 if self.state == State::Dictating {
                     self.cancel(now, &mut out);
                 }
                 self.set_state(State::Listening, now, &mut out);
             }
-            Event::X11(X11Event::TypedBox { open: false }) => self.cancel(now, &mut out),
-            Event::X11(X11Event::ActiveWindow(window)) => self.window = Some(window),
-            Event::X11(X11Event::Typed { id, text }) | Event::Io(IoEvent::Typed { id, text }) => {
-                self.typed(id, &text, now, &mut out)
-            }
+            Event::Desktop(DesktopEvent::TypedBox { open: false }) => self.cancel(now, &mut out),
+            Event::Desktop(DesktopEvent::ActiveWindow(window)) => self.window = Some(window),
+            Event::Desktop(DesktopEvent::Typed { id, text })
+            | Event::Io(IoEvent::Typed { id, text }) => self.typed(id, &text, now, &mut out),
             Event::Io(IoEvent::OpenBox { id }) => self.open_box(id, now, &mut out),
-            Event::X11(X11Event::WindowChanged) => self.forget_labels(&mut out),
-            Event::X11(X11Event::UseHerdr {
+            Event::Desktop(DesktopEvent::WindowChanged) => self.forget_labels(&mut out),
+            Event::Desktop(DesktopEvent::UseHerdr {
                 id,
                 generation,
                 tab,
@@ -207,7 +206,7 @@ impl Core {
                     });
                 }
             }
-            Event::X11(X11Event::Notice {
+            Event::Desktop(DesktopEvent::Notice {
                 id,
                 generation,
                 notice,
@@ -288,7 +287,7 @@ impl Core {
                         self.finish_working(id);
                     }
                     let numbers = self.labels.iter().map(|label| label.number).collect();
-                    out.push(Action::X11(X11Request::ShowLabels {
+                    out.push(Action::Desktop(DesktopRequest::ShowLabels {
                         id,
                         generation,
                         labels: self.labels.clone(),
@@ -314,7 +313,7 @@ impl Core {
                     out.push(match text.and_then(|text| command::typable(&text.0)) {
                         Some(text) => {
                             self.start_working(id);
-                            perform(id, generation, Input::TypeInWindow { text, window })
+                            perform(id, generation, window, Input::TypeInWindow { text, window })
                         }
                         None => {
                             self.finish_working(id);
@@ -441,7 +440,7 @@ impl Core {
         }
         let generation = self.generation.current();
         out.push(Action::Parsed { id, kind: "box" });
-        out.push(Action::X11(X11Request::OpenBox { id, generation }));
+        out.push(Action::Desktop(DesktopRequest::OpenBox { id, generation }));
         self.set_state(State::Listening, now, out);
     }
 
@@ -560,7 +559,8 @@ impl Core {
         if works {
             self.start_working(id);
         }
-        out.extend(input.map(|input| perform(id, generation, input)));
+        let window = self.window.as_ref().map(|window| window.window);
+        out.extend(input.map(|input| perform(id, generation, window, input)));
         // Restarts the timeout if listening; an idle core stays idle.
         self.set_state(self.state, now, out);
     }
@@ -573,7 +573,7 @@ impl Core {
         self.labels_deadline = None;
         self.abandon_scan(out);
         // Sent even if the core knows of no labels: "stop" must leave a clean screen.
-        out.push(Action::X11(X11Request::HideLabels));
+        out.push(Action::Desktop(DesktopRequest::HideLabels));
         out.push(Action::Stt(SttRequest::SetLabels(Vec::new())));
         out.push(Action::Io(IoRequest::Cancel));
         self.set_state(State::Idle, now, out);
@@ -588,7 +588,7 @@ impl Core {
         self.overlay_visible = true;
         self.labels_deadline = None;
         let generation = self.generation.current();
-        out.push(Action::X11(X11Request::ShowLabels {
+        out.push(Action::Desktop(DesktopRequest::ShowLabels {
             id: CommandId::next(),
             generation,
             labels: Vec::new(),
@@ -637,7 +637,7 @@ impl Core {
         if self.overlay_visible || !self.labels.is_empty() {
             self.labels.clear();
             self.overlay_visible = false;
-            out.push(Action::X11(X11Request::HideLabels));
+            out.push(Action::Desktop(DesktopRequest::HideLabels));
             out.push(Action::Stt(SttRequest::SetLabels(Vec::new())));
             if clear_browser && browser {
                 out.push(Action::Io(IoRequest::ClearBrowser));
@@ -684,7 +684,7 @@ impl Core {
         self.labels.clear();
         self.overlay_visible = true;
         self.labels_deadline = None;
-        out.push(Action::X11(X11Request::ShowLabels {
+        out.push(Action::Desktop(DesktopRequest::ShowLabels {
             id,
             generation,
             labels: Vec::new(),
@@ -721,10 +721,11 @@ pub fn is_terminal_class(class: &str) -> bool {
     )
 }
 
-fn perform(id: CommandId, generation: u64, input: Input) -> Action {
-    Action::X11(X11Request::Perform {
+fn perform(id: CommandId, generation: u64, window: Option<u64>, input: Input) -> Action {
+    Action::Desktop(DesktopRequest::Perform {
         id,
         generation,
+        window,
         input,
     })
 }

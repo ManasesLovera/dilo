@@ -1,4 +1,4 @@
-//! Typed messages between the core and the X11, STT and IO threads.
+//! Typed messages between the core and the desktop, STT and IO threads.
 //!
 //! Every thread sends [`Event`]s into the core's single queue. The core answers each
 //! one with [`Action`]s, which the event loop routes in order to the thread named by
@@ -39,11 +39,18 @@ impl fmt::Debug for Audio {
     }
 }
 
+/// Why the event loop woke up.
+#[derive(Clone, Debug)]
+pub enum Incoming {
+    Core(Event),
+    Quit,
+}
+
 /// Input to the core.
 #[derive(Clone, Debug)]
 pub enum Event {
     Stt(SttEvent),
-    X11(X11Event),
+    Desktop(DesktopEvent),
     Io(IoEvent),
     /// Time passed; send it when [`Core::deadline`](crate::core::Core::deadline) is
     /// reached. Ask again after every event, since it moves.
@@ -104,14 +111,15 @@ pub enum SttRequest {
     StartDictation { generation: u64 },
 }
 
-/// The active window as the X11 thread sees it, for scans and grid fallback.
+/// The active window as the desktop backend sees it, for scans and grid fallback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveWindowInfo {
     pub pid: u32,
     pub class: String,
-    /// Client area in X11 root coordinates.
+    /// Visible window area without shadows, in the coordinates of [`Rect`].
     pub geometry: Rect,
-    /// The X11 window ID of the active toplevel.
+    /// Backend-specific ID of the active toplevel, stable while the window exists.
+    /// On X11 it is the window ID, or the root window when no window is active.
     pub window: u64,
 }
 
@@ -161,7 +169,7 @@ impl Notice {
 }
 
 #[derive(Clone, Debug)]
-pub enum X11Event {
+pub enum DesktopEvent {
     Hotkey,
     /// The floating logo's stop button: same as `para`/`stop`.
     Stop,
@@ -190,7 +198,7 @@ pub enum X11Event {
         generation: u64,
         notice: Notice,
     },
-    /// The X server confirmed a request. For metrics; the core ignores it.
+    /// The desktop confirmed a request. For metrics; the core ignores it.
     Done {
         id: CommandId,
         at: Instant,
@@ -219,12 +227,12 @@ pub enum Input {
     },
     /// Uses the active application's key map.
     DeleteWord,
-    /// Uses the active application's key map, or answers [`X11Event::UseHerdr`].
+    /// Uses the active application's key map, or answers [`DesktopEvent::UseHerdr`].
     Tab(Tab),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum X11Request {
+pub enum DesktopRequest {
     /// Replace any labels on screen with these.
     ShowLabels {
         id: CommandId,
@@ -240,6 +248,9 @@ pub enum X11Request {
     Perform {
         id: CommandId,
         generation: u64,
+        /// The window that was active when the core decided this. A backend whose own
+        /// view may already be newer must refuse input if another window has focus.
+        window: Option<u64>,
         input: Input,
     },
     /// Change what the floating logo shows.
@@ -409,7 +420,7 @@ impl Rejection {
 /// Output of the core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    X11(X11Request),
+    Desktop(DesktopRequest),
     Stt(SttRequest),
     Io(IoRequest),
     /// For metrics: the command type, never its text.
@@ -428,7 +439,7 @@ pub enum Action {
         id: CommandId,
         reason: Rejection,
     },
-    /// Work that did not go through the X11 thread finished with this outcome.
+    /// Work that did not go through the desktop backend finished with this outcome.
     Finished {
         id: CommandId,
         outcome: Outcome,
