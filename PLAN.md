@@ -948,5 +948,5 @@ to make a row pass.
   not an app or extension bug: extension labels, click and clear always passed
   before navigation, and one run typed only `ion` into the omnibox. The test now
   waits 500 ms after Ctrl+L, types with 20 ms between keys and waits 400 ms before
-  Enter, without changing any assertion. It passed alone in 6.09 s and again on
-  attempt 1 of the sequential suite run with load average 7.40 to 8.26.
+  Enter, without changing any assertion. It passed on attempt 1 of the sequential
+  suite run in 6.09 s with load average 7.40 to 8.26.
