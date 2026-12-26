@@ -533,7 +533,7 @@ fn run_no_microphone() {
         thread::sleep(Duration::from_millis(30));
     }
 
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let log = fs::read_to_string(&stderr_log).unwrap_or_default();
         if log.contains("waiting for microphone") {

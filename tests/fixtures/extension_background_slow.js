@@ -97,7 +97,10 @@ vm.runInContext(source, vm.createContext({ chrome, setTimeout, clearTimeout, per
 
 assert(typeof runtimeListener === "function", "background did not register onMessage");
 for (const frameId of [0, 1, 2]) {
-  runtimeListener({ v: 1, type: "hello" }, { tab: { id: 7 }, frameId });
+  runtimeListener(
+    { v: 1, type: "hello" },
+    { tab: { id: 7 }, frameId, documentId: `doc-${frameId}` },
+  );
 }
 
 function labels(id) {
@@ -124,6 +127,39 @@ function labels(id) {
   assert(second.labels.length === 20, `second reply should recover all 20 labels, got ${second.labels.length}`);
   const third = await labels(3);
   assert(third.labels.length === 20, `third reply should still have 20 labels, got ${third.labels.length}`);
+
+  // A navigating iframe keeps its frameId: the new document's hello can arrive
+  // before the old document's unload. The stale unload must not remove it.
+  runtimeListener(
+    { v: 1, type: "hello" },
+    { tab: { id: 7 }, frameId: 2, documentId: "doc-2-new" },
+  );
+  runtimeListener(
+    { v: 1, type: "unload" },
+    { tab: { id: 7 }, frameId: 2, documentId: "doc-2-old" },
+  );
+  const fourth = await labels(4);
+  assert(fourth.labels.length === 20, `stale iframe unload removed a live frame: ${fourth.labels.length}`);
+
+  // The same race for the top-level document must not remove the tab's frames.
+  runtimeListener(
+    { v: 1, type: "hello" },
+    { tab: { id: 7 }, frameId: 0, documentId: "doc-0-new" },
+  );
+  runtimeListener(
+    { v: 1, type: "unload" },
+    { tab: { id: 7 }, frameId: 0, documentId: "doc-0-old" },
+  );
+  const fifth = await labels(5);
+  assert(fifth.labels.length === 20, `stale top-level unload removed live frames: ${fifth.labels.length}`);
+
+  // An unload from the current document still removes that frame.
+  runtimeListener(
+    { v: 1, type: "unload" },
+    { tab: { id: 7 }, frameId: 2, documentId: "doc-2-new" },
+  );
+  const sixth = await labels(6);
+  assert(sixth.labels.length === 17, `current unload should remove 3 labels, got ${sixth.labels.length}`);
   console.log("background slow frame test passed");
   process.exit(0);
 })().catch((error) => {

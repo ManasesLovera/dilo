@@ -920,15 +920,14 @@ fn stt_thread(
     // while keeping early requests for the listener. A dictation request cannot
     // record without a microphone, so answer it with DictationFailed at once.
     let mut pending = Vec::new();
-    let mut announced = false;
+    let mut wait_notice = MicrophoneWait::new();
     loop {
         let status = reader.status();
         if matches!(status, AudioStatus::Capturing(_)) {
             break;
         }
-        if !announced && let Some(message) = waiting_for_microphone(&status) {
+        if let Some(message) = wait_notice.notice(&status) {
             eprintln!("{message}");
-            announced = true;
         }
         match requests.try_recv() {
             Ok(SttRequest::StartDictation { generation }) => {
@@ -973,7 +972,7 @@ fn stt_thread(
     }
 }
 
-/// The one message printed while waiting for a microphone, with any failure reason.
+/// The message for a microphone status, with any failure reason.
 fn waiting_for_microphone(status: &AudioStatus) -> Option<String> {
     match status {
         AudioStatus::Capturing(_) => None,
@@ -984,6 +983,48 @@ fn waiting_for_microphone(status: &AudioStatus) -> Option<String> {
             "dilo: waiting for microphone: {}: {problem}",
             device.name
         )),
+    }
+}
+
+/// Prints the waiting message only after a short grace period, so a normal start
+/// does not print it, and prints again if the status becomes Failed with a reason.
+struct MicrophoneWait {
+    started: Instant,
+    waiting_printed: bool,
+    last_failure: Option<String>,
+}
+
+impl MicrophoneWait {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            waiting_printed: false,
+            last_failure: None,
+        }
+    }
+
+    fn notice(&mut self, status: &AudioStatus) -> Option<String> {
+        match status {
+            AudioStatus::Capturing(_) => None,
+            AudioStatus::Failed(_, _) => {
+                let message = waiting_for_microphone(status)?;
+                if self.last_failure.as_deref() == Some(message.as_str()) {
+                    return None;
+                }
+                self.last_failure = Some(message.clone());
+                Some(message)
+            }
+            AudioStatus::Waiting => {
+                if self.waiting_printed
+                    || self.last_failure.is_some()
+                    || self.started.elapsed() < Duration::from_secs(2)
+                {
+                    return None;
+                }
+                self.waiting_printed = true;
+                waiting_for_microphone(status)
+            }
+        }
     }
 }
 
@@ -2008,5 +2049,30 @@ mod tests {
         let waiting = waiting_for_microphone(&AudioStatus::Waiting).expect("waiting message");
         assert!(waiting.contains("waiting for microphone"));
         assert!(waiting_for_microphone(&AudioStatus::Capturing(device)).is_none());
+    }
+
+    #[test]
+    fn waiting_waits_before_printing_and_prints_a_later_failure() {
+        let device = Device {
+            id: "headset".into(),
+            name: "Headset".into(),
+        };
+        let failed = AudioStatus::Failed(device, "device busy".into());
+        let mut wait = MicrophoneWait::new();
+        assert!(wait.notice(&AudioStatus::Waiting).is_none());
+        wait.started = Instant::now() - Duration::from_secs(2);
+        let waiting = wait.notice(&AudioStatus::Waiting).expect("waiting message");
+        assert!(waiting.contains("waiting for microphone"));
+        assert!(wait.notice(&AudioStatus::Waiting).is_none());
+        let failure = wait.notice(&failed).expect("failure message");
+        assert!(failure.contains("device busy"));
+        assert!(wait.notice(&failed).is_none());
+        let mut immediate = MicrophoneWait::new();
+        assert!(
+            immediate
+                .notice(&failed)
+                .expect("failure message")
+                .contains("device busy")
+        );
     }
 }

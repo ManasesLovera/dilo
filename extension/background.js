@@ -25,7 +25,7 @@ let timer = null;
 let labels = null;
 /** Bumped whenever labels start or stop; work from an older generation stops. */
 let generation = 0;
-/** tabId -> frameIds that run the content script. */
+/** tabId -> Map(frameId -> documentId) for frames that run the content script. */
 const framesByTab = new Map();
 
 function native(message) {
@@ -151,7 +151,7 @@ async function showLabels(id) {
     native({ v: VERSION, type: "labeled", id, ms: 0, labels: [], frames: [] });
     return;
   }
-  const frameIds = [...(framesByTab.get(tab.id) ?? [])].sort((a, b) => a - b);
+  const frameIds = [...(framesByTab.get(tab.id)?.keys() ?? [])].sort((a, b) => a - b);
   const collected = await Promise.all(
     frameIds.map(async (frameId) => ({
       frameId,
@@ -266,23 +266,25 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     case "hello":
       if (tabId !== undefined) {
         let frames = framesByTab.get(tabId);
-        if (!frames) framesByTab.set(tabId, (frames = new Set()));
-        frames.add(frameId);
+        if (!frames) framesByTab.set(tabId, (frames = new Map()));
+        frames.set(frameId, sender.documentId);
       }
       connect();
       return false;
     case "unload":
-      // A frame is going away. The top-level page also destroys its subframes;
-      // pages without content scripts (for example chrome:// pages) then
-      // legitimately have no labels.
+      // A frame is going away. Ignore an unload from an older document: a
+      // navigating frame can deliver the new document's hello before the old
+      // document's unload, and both share the same frameId.
       if (tabId !== undefined) {
-        if (frameId === 0) {
-          framesByTab.delete(tabId);
-          if (labels && labels.tabId === tabId) clearLabels("navigate", true);
-        } else {
-          const frames = framesByTab.get(tabId);
-          frames?.delete(frameId);
-          if (frames?.size === 0) framesByTab.delete(tabId);
+        const frames = framesByTab.get(tabId);
+        if (frames?.get(frameId) === sender.documentId) {
+          if (frameId === 0) {
+            framesByTab.delete(tabId);
+            if (labels && labels.tabId === tabId) clearLabels("navigate", true);
+          } else {
+            frames.delete(frameId);
+            if (frames.size === 0) framesByTab.delete(tabId);
+          }
         }
       }
       return false;
