@@ -16,6 +16,7 @@ use crate::{
     core::State,
     labels::{Label, Rect},
     metrics::CommandId,
+    widget::WidgetStatus,
 };
 
 /// Text the user said, typed or dictated. `Debug` hides it so it cannot reach a log.
@@ -162,6 +163,8 @@ impl Notice {
 #[derive(Clone, Debug)]
 pub enum X11Event {
     Hotkey,
+    /// The floating logo's stop button: same as `para`/`stop`.
+    Stop,
     /// The small typed-command box opened or was cancelled.
     TypedBox {
         open: bool,
@@ -239,6 +242,8 @@ pub enum X11Request {
         generation: u64,
         input: Input,
     },
+    /// Change what the floating logo shows.
+    WidgetStatus(WidgetStatus),
 }
 
 #[derive(Clone, Debug)]

@@ -191,6 +191,12 @@ impl<'a> Input<'a> {
         Ok(())
     }
 
+    /// Current pointer position in root coordinates.
+    pub fn pointer_position(&self) -> Result<(i32, i32)> {
+        let reply = self.x11.conn.query_pointer(self.x11.root)?.reply()?;
+        Ok((i32::from(reply.root_x), i32::from(reply.root_y)))
+    }
+
     pub fn scroll(&self, direction: Scroll) -> Result<()> {
         let button = if direction == Scroll::Up { 4 } else { 5 };
         for _ in 0..3 {

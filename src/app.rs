@@ -53,7 +53,12 @@ use crate::{
     },
     tray,
     typed::{self, KeyLayout},
-    x11::{self, X11, input::Input as X11Input, overlay::Overlay},
+    x11::{
+        self, X11,
+        input::Input as X11Input,
+        overlay::Overlay,
+        widget::{FloatingLogo, WidgetClick},
+    },
 };
 
 /// Why the event loop woke up.
@@ -238,6 +243,7 @@ fn run_inner(config: Config) -> Result<(), String> {
     let mut core = Core::new(&config, generation);
     let mut metrics = Metrics::default();
     let mut pending: HashMap<CommandId, Pending> = HashMap::new();
+    let mut widget_status = core.widget_status();
 
     loop {
         let event = match core.deadline() {
@@ -322,6 +328,11 @@ fn run_inner(config: Config) -> Result<(), String> {
             &mut metrics,
             &mut pending,
         );
+        let next_widget_status = core.widget_status();
+        if next_widget_status != widget_status {
+            widget_status = next_widget_status;
+            let _ = x11_tx.send(X11Request::WidgetStatus(widget_status));
+        }
     }
 
     drop(x11_tx);
@@ -452,6 +463,7 @@ fn route_actions(
                         metrics.mark(*id, Step::ActionSent, now);
                     }
                     X11Request::HideLabels => {}
+                    X11Request::WidgetStatus(_) => {}
                 }
                 let _ = x11_tx.send(request);
             }
@@ -1523,6 +1535,17 @@ fn x11_thread(
             return;
         }
     };
+    let widget = if config.floating_logo {
+        match FloatingLogo::new(&x, config.floating_logo_scale, config.primary_language) {
+            Ok(widget) => Some(widget),
+            Err(error) => {
+                let _ = ready.send(Err(error.to_string()));
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let input = X11Input::new(&x);
     let active_atom = match x.conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
         Ok(cookie) => match cookie.reply() {
@@ -1539,7 +1562,8 @@ fn x11_thread(
     };
     let root_events = x.conn.change_window_attributes(
         x.root,
-        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        &ChangeWindowAttributesAux::new()
+            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
     );
     let root_events = match root_events {
         Ok(cookie) => cookie.check().map_err(|error| error.to_string()),
@@ -1575,6 +1599,7 @@ fn x11_thread(
                     handle_x11_request(
                         &x,
                         &overlay,
+                        widget.as_ref(),
                         &input,
                         &config,
                         &mut ui,
@@ -1591,7 +1616,15 @@ fn x11_thread(
             match x.poll_event() {
                 Ok(Some(event)) => {
                     worked = true;
-                    let _ = handle_x11_event(&x, &overlay, &mut ui, event, active_atom, &incoming);
+                    let _ = handle_x11_event(
+                        &x,
+                        &overlay,
+                        widget.as_ref(),
+                        &mut ui,
+                        event,
+                        active_atom,
+                        &incoming,
+                    );
                 }
                 Ok(None) => break,
                 Err(_) => {
@@ -1741,17 +1774,61 @@ fn close_box(x: &X11, overlay: &Overlay, ui: &mut X11Ui, restore: bool, time: u3
     }
 }
 
+fn overlay_has_content(ui: &X11Ui) -> bool {
+    ui.box_open || !ui.last_labels.is_empty() || ui.last_notice.is_some()
+}
+
+/// Keeps the logo above apps and labels/the typed box above the logo.
+fn restack(overlay: &Overlay, widget: Option<&FloatingLogo<'_>>, ui: &X11Ui) {
+    if let Some(widget) = widget {
+        let _ = widget.raise();
+    }
+    if overlay_has_content(ui) {
+        let _ = overlay.raise();
+    }
+}
+
 fn handle_x11_event(
     x: &X11,
     overlay: &Overlay,
+    widget: Option<&FloatingLogo<'_>>,
     ui: &mut X11Ui,
     event: Event,
     active_atom: u32,
     incoming: &Sender<Incoming>,
 ) -> x11::Result<()> {
     match &event {
+        Event::Expose(expose)
+            if widget.is_some_and(|widget| expose.window == widget.window())
+                && expose.count == 0 =>
+        {
+            if let Some(widget) = widget {
+                let _ = widget.handle_event(&event);
+            }
+        }
         Event::Expose(expose) if expose.window == overlay.window() && expose.count == 0 => {
             let _ = overlay.handle_event(&event);
+        }
+        Event::ButtonPress(button)
+            if widget.is_some_and(|widget| button.event == widget.window()) =>
+        {
+            if button.detail == 1
+                && let Some(action) = widget.and_then(|widget| {
+                    widget.click_at(i32::from(button.event_x), i32::from(button.event_y))
+                })
+            {
+                let event = match action {
+                    WidgetClick::Hotkey => X11Event::Hotkey,
+                    WidgetClick::Stop => X11Event::Stop,
+                };
+                let _ = incoming.send(Incoming::Core(CoreEvent::X11(event)));
+            }
+        }
+        Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+            if let Some(widget) = widget {
+                let _ = widget.reposition();
+            }
+            restack(overlay, widget, ui);
         }
         Event::KeyPress(key) => {
             if x.is_hotkey(&event) {
@@ -1774,6 +1851,7 @@ fn handle_x11_event(
                 typed::KeyAction::Enter => {
                     let text = std::mem::take(&mut ui.box_text);
                     close_box(x, overlay, ui, true, key.time);
+                    restack(overlay, widget, ui);
                     if !text.trim().is_empty() {
                         let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Typed {
                             id: CommandId::next(),
@@ -1783,6 +1861,7 @@ fn handle_x11_event(
                 }
                 typed::KeyAction::Escape => {
                     close_box(x, overlay, ui, false, key.time);
+                    restack(overlay, widget, ui);
                     let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::TypedBox {
                         open: false,
                     })));
@@ -1798,15 +1877,27 @@ fn handle_x11_event(
             if property.window == x.root && property.atom == active_atom =>
         {
             refresh_active(x, ui, incoming, true);
+            restack(overlay, widget, ui);
         }
         Event::ConfigureNotify(configure) if configure.window == ui.active_window => {
             refresh_active(x, ui, incoming, true);
+            restack(overlay, widget, ui);
+        }
+        Event::MapNotify(map)
+            if map.event == x.root
+                && widget.is_some_and(|widget| {
+                    map.window != widget.window() && map.window != overlay.window()
+                }) =>
+        {
+            restack(overlay, widget, ui);
         }
         Event::ButtonPress(button) if button.event == ui.active_window => {
             let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::WindowChanged)));
+            restack(overlay, widget, ui);
         }
         Event::DestroyNotify(destroy) if destroy.window == ui.active_window => {
             refresh_active(x, ui, incoming, true);
+            restack(overlay, widget, ui);
         }
         Event::MappingNotify(_) if ui.box_open => {
             ui.layout = load_layout(x);
@@ -1844,19 +1935,54 @@ fn chord_names(chord: &Chord) -> Vec<String> {
     names
 }
 
+/// Runs synthetic pointer input at a root position, temporarily clearing the
+/// widget's input region when that position is over it so the app below gets it.
+fn input_through_widget(
+    widget: Option<&FloatingLogo<'_>>,
+    x: i32,
+    y: i32,
+    action: impl FnOnce() -> x11::Result<()>,
+) -> x11::Result<()> {
+    let Some(widget) = widget.filter(|widget| widget.covers_screen_point(x, y)) else {
+        return action();
+    };
+    if let Err(error) = widget.suspend_input() {
+        let _ = widget.restore_input();
+        return Err(error);
+    }
+    let performed = action();
+    // XTEST queues pointer events asynchronously; keep the widget's input
+    // region empty until the server has routed them to the app below.
+    if performed.is_ok() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let restored = widget.restore_input();
+    match (performed, restored) {
+        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn perform_input(
     input: &X11Input,
     config: &Config,
     ui: &X11Ui,
+    widget: Option<&FloatingLogo<'_>>,
     active: &ActiveWindowInfo,
     generation: &Generation,
     request_generation: u64,
     action: &Input,
 ) -> PerformOutcome {
     let result = match action {
-        Input::Click { x: px, y: py } => input.click(*px, *py, 1),
+        Input::Click { x: px, y: py } => {
+            input_through_widget(widget, *px, *py, || input.click(*px, *py, 1))
+        }
         Input::Press(key) => input.command_key(*key),
-        Input::Scroll(scroll) => input.scroll(*scroll),
+        Input::Scroll(scroll) => match input.pointer_position() {
+            Ok((x, y)) => input_through_widget(widget, x, y, || input.scroll(*scroll)),
+            Err(error) => Err(error),
+        },
         Input::Type(text) => {
             return match input.type_text(&text.0, generation, request_generation, ui.active_window)
             {
@@ -1911,6 +2037,7 @@ fn perform_input(
 fn handle_x11_request(
     x: &X11,
     overlay: &Overlay,
+    widget: Option<&FloatingLogo<'_>>,
     input: &X11Input,
     config: &Config,
     ui: &mut X11Ui,
@@ -1937,6 +2064,7 @@ fn handle_x11_request(
             if drawn.is_ok() {
                 ui.last_labels = labels;
                 ui.last_notice = notice;
+                restack(overlay, widget, ui);
                 let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Done {
                     id,
                     at: Instant::now(),
@@ -1953,6 +2081,7 @@ fn handle_x11_request(
             ui.last_labels.clear();
             ui.last_notice = None;
             let _ = overlay.clear();
+            restack(overlay, widget, ui);
         }
         X11Request::OpenBox {
             id,
@@ -1963,6 +2092,7 @@ fn handle_x11_request(
                 return;
             }
             if ui.box_open || open_box(x, overlay, ui, CURRENT_TIME) {
+                restack(overlay, widget, ui);
                 let _ = incoming.send(Incoming::Core(CoreEvent::X11(X11Event::Done {
                     id,
                     at: Instant::now(),
@@ -1987,6 +2117,7 @@ fn handle_x11_request(
                 input,
                 config,
                 ui,
+                widget,
                 &active,
                 generation,
                 request_generation,
@@ -2025,6 +2156,13 @@ fn handle_x11_request(
                         notice,
                     })));
                 }
+            }
+        }
+        X11Request::WidgetStatus(status) => {
+            if let Some(widget) = widget
+                && widget.set_status(status).is_ok()
+            {
+                restack(overlay, Some(widget), ui);
             }
         }
     }

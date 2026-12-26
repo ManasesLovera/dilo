@@ -9,15 +9,18 @@ an AI agent: commands are matched against a fixed list.
 
 ## Status and what works
 
-Version 0.1 implements M1 to M6 of [PLAN.md](PLAN.md). Synthetic end-to-end tests on a
-private Xvfb display verify both languages for every command, cancellation, offline
-local commands, the Chrome extension, cloud dictation against a local fake server,
-settings errors, autostart entry creation and the user install command.
+Version 0.1 implements M1 to M6 of [PLAN.md](PLAN.md), plus the pixel art tray icon
+and the floating logo widget. Synthetic end-to-end tests on a private Xvfb display
+verify both languages for every command, cancellation, offline local commands, the
+Chrome extension, cloud dictation against a local fake server, settings errors,
+autostart entry creation, the user install command and the floating logo widget.
 
 The real Xfce session, live voice accuracy, real microphones (including unplugging the
 headset), real everyday apps, real OpenRouter calls and an 8-hour run are still
-**UNVERIFIED**. The measured results and the exact UNVERIFIED list are in section 10
-of [PLAN.md](PLAN.md). Known limits are below.
+**UNVERIFIED**. Real Xfce rendering and the floating logo on two physical monitors are
+**UNVERIFIED**; it was tested on a private Xvfb with xfwm4 without a compositor. The
+measured results and the exact UNVERIFIED list are in section 10 of
+[PLAN.md](PLAN.md). Known limits are below.
 
 ## Requirements and setup
 
@@ -239,6 +242,8 @@ all defaults. A missing file is not an error. Errors appear on stderr.
 | `primary_language` | `"es"` | `"es"` or `"en"`: wins when the two models disagree and nothing else decides |
 | `microphone` | system default | Device ID or part of its name, such as `"Headset"`; omit to follow and reconnect |
 | `wake_word` | `true` | `true` accepts `dilo` and `hey dilo`; `false` leaves only `Super+Space` |
+| `floating_logo` | `true` | `true` shows the floating logo widget; `false` hides it |
+| `floating_logo_scale` | `2` | Whole number 1 to 8: logo multiplier (`2` draws 64x64) |
 | `[apps]` | built-in aliases | Alias to a program string or list of a program and arguments |
 | `[keys."<class>"]` | see below | `delete_word`, `next_tab`, `previous_tab`, `close_tab` chords |
 
@@ -288,6 +293,30 @@ work there.
 `para` and `stop` cancel everything: pending scans, typing, clicks, herdr actions and
 plain and cloud dictation. Closing a tab with `cierra pestaña` or `close tab` runs at
 once without confirmation.
+
+## Floating logo widget
+
+A small Dilo logo floats at the top center of the primary monitor with a small top
+margin. It is an override-redirect ARGB window that never takes keyboard focus or
+changes the active window; it stays above other windows and moves back to the primary
+monitor when monitors change. The artwork is the exact `assets/logo/logo.map` pixel
+art drawn at `floating_logo_scale` times its 32 by 32 size (2 draws 64 by 64 with
+nearest-neighbor pixels and transparency). Without a compositor the SHAPE extension
+clips the bounding and input regions to the visible pixels, so there is no black box.
+Idle shows only the logo and does no redraws.
+
+Listening and Dictating show a small rounded gray pill just below the logo with a
+short word and a round stop button. While a command or cloud transcription is running
+the pill shows the working word. The words follow `primary_language`: Spanish shows
+`Escuchando`, `Dictando` and `Trabajando`; English shows `Listening`, `Dictating` and
+`Working`. Recognized speech is never shown. Clicking the logo does the same as
+`Super+Space`; clicking the stop button does the same as `para`/`stop`. Clicks outside
+the visible logo and pill pass through to the app below, and labels or the grid draw
+above the widget. When a label or grid click targets a point under the widget, Dilo
+empties the widget input region for that click so the app underneath receives it. The
+widget never appears as the active window or in AT-SPI label scans. The tray icon is
+unchanged. Set `floating_logo = false` to turn the widget off; an invalid
+`floating_logo_scale` prints a clear error and uses the default 2.
 
 ## Keys, typing and tabs
 
@@ -361,7 +390,9 @@ UNVERIFIED. The approval for up to $0.05 of live testing remains unspent.
 ## Known limits
 
 - Xfce on X11 only; GNOME/Wayland is unsupported. The real Xfce session, dual
-  monitors, audio routing and status icon area are UNVERIFIED.
+  monitors, audio routing and status icon area are UNVERIFIED. Real Xfce rendering of
+  the floating logo and its repositioning on two physical monitors are UNVERIFIED; it
+  was tested on a private Xvfb with xfwm4 and no compositor.
 - Synthetic speech measures speed, not accuracy with your voice. Wake-word
   near-homophones can trigger falsely; real voice accuracy is UNVERIFIED.
 - A single command mixing Spanish and English is not reliably supported.
@@ -388,7 +419,11 @@ terminal first. Keep `para`/`stop` or `Super+Space` handy to cancel.
 1. Start with the internal microphone: say `hey dilo etiquetas`, click a label, and
    say `para`; repeat `Super+Space + etiquetas`.
 2. Check that the status icon shows Idle, Listening and Dictating and that Quit exits
-   Dilo cleanly.
+   Dilo cleanly. Check the floating logo at the top center of the primary monitor in
+   Idle, Listening (`Escuchando`/`Listening`), Dictating (`Dictando`/`Dictating`) and
+   while a command or transcription runs (`Trabajando`/`Working`); click the logo to
+   toggle listening, click the red stop button, confirm clicks pass through outside the
+   logo and pill, and check it follows the primary monitor with two monitors.
 3. Plug in the C-Media headset while Dilo runs and repeat one command; unplug it and
    repeat again. The internal microphone is the tested focus; headset switching is
    deferred and UNVERIFIED.

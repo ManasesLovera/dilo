@@ -10,6 +10,7 @@ use dilo::{
         Rejection, SpeechTimes, Spoken, SttEvent, SttRequest, X11Event, X11Request,
     },
     metrics::CommandId,
+    widget::WidgetStatus,
 };
 
 /// A core with a fake clock.
@@ -1217,4 +1218,182 @@ fn dictation_unavailable_shows_a_notice_and_local_commands_keep_working() {
             1
         );
     }
+}
+
+#[test]
+fn floating_logo_status_tracks_commands_dictation_and_stop() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+
+    let actions = rig.hotkey();
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Io(IoRequest::Status(State::Listening))))
+    );
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+
+    let actions = rig.say("etiquetas");
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let command_id = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Parsed { id, kind } if *kind == "labels" => Some(*id),
+            _ => None,
+        })
+        .expect("labels command id");
+    let (generation, scan) = scan_of(&actions);
+    rig.scanned(generation, scan, &[label(1, Target::Point)]);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let now = rig.now;
+    rig.send(Event::X11(X11Event::Done {
+        id: command_id,
+        at: now,
+    }));
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+
+    let actions = rig.say("dictado");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Stt(SttRequest::StartDictation { .. })))
+    );
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Dictating);
+    let generation = rig.generation.current();
+    let actions = rig.audio(generation);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Io(IoRequest::Transcribe { .. })))
+    );
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let actions = rig.transcribed(generation, Some("hola"));
+    let done = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::X11(X11Request::Perform { id, .. }) => Some(*id),
+            _ => None,
+        })
+        .expect("typing perform id");
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let now = rig.now;
+    rig.send(Event::X11(X11Event::Done { id: done, at: now }));
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+
+    let actions = rig.say("dictado");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Stt(SttRequest::StartDictation { .. })))
+    );
+    let generation = rig.generation.current();
+    rig.audio(generation);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let actions = rig.send(Event::X11(X11Event::Stop));
+    assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+    assert!(actions.contains(&Action::Io(IoRequest::Cancel)));
+    assert_eq!(rig.core.state(), State::Idle);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+
+    let actions = rig.send(Event::X11(X11Event::Stop));
+    assert!(actions.contains(&Action::X11(X11Request::HideLabels)));
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+}
+
+#[test]
+fn window_change_during_a_scan_clears_working_in_idle_and_listening() {
+    let mut rig = Rig::new();
+    let actions = rig.typed("etiquetas");
+    let (generation, scan) = scan_of(&actions);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let actions = rig.send(Event::X11(X11Event::WindowChanged));
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::Cancelled {
+            reason: Rejection::Stale,
+            ..
+        }
+    )));
+    assert_eq!(rig.core.state(), State::Idle);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+    assert!(!rig.core.is_working());
+    let late = rig.scanned(generation, scan, &[label(1, Target::Point)]);
+    assert!(late.is_empty(), "late scan accepted: {late:?}");
+    assert_eq!(rig.core.state(), State::Idle);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+
+    rig.hotkey();
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+    let actions = rig.say("etiquetas");
+    let (generation, scan) = scan_of(&actions);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    rig.send(Event::X11(X11Event::WindowChanged));
+    assert_eq!(rig.core.state(), State::Listening);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+    assert!(!rig.core.is_working());
+    let late = rig.scanned(generation, scan, &[label(1, Target::Point)]);
+    assert!(late.is_empty(), "late scan accepted: {late:?}");
+    assert_eq!(rig.core.state(), State::Listening);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Listening);
+}
+
+#[test]
+fn listening_timeout_during_a_scan_clears_working() {
+    let mut rig = Rig::new();
+    rig.hotkey();
+    let actions = rig.say("etiquetas");
+    let (generation, scan) = scan_of(&actions);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let actions = rig.wait(10);
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Io(IoRequest::Status(State::Idle))))
+    );
+    assert_eq!(rig.core.state(), State::Idle);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+    assert!(!rig.core.is_working());
+    let late = rig.scanned(generation, scan, &[label(1, Target::Point)]);
+    assert!(late.is_empty(), "late scan accepted: {late:?}");
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+}
+
+#[test]
+fn late_done_from_an_old_command_does_not_clear_a_newer_working_state() {
+    let mut rig = Rig::new();
+    let old = rig.typed("etiquetas");
+    let old_id = old
+        .iter()
+        .find_map(|action| match action {
+            Action::Parsed { id, kind } if *kind == "labels" => Some(*id),
+            _ => None,
+        })
+        .expect("old command id");
+    let new = rig.typed("escribe hola");
+    let new_id = new
+        .iter()
+        .find_map(|action| match action {
+            Action::Parsed { id, kind } if *kind == "type" => Some(*id),
+            _ => None,
+        })
+        .expect("new command id");
+    assert_ne!(old_id, new_id);
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Working);
+    let now = rig.now;
+    rig.send(Event::X11(X11Event::Done {
+        id: old_id,
+        at: now,
+    }));
+    assert_eq!(
+        rig.core.widget_status(),
+        WidgetStatus::Working,
+        "old Done must not clear the newer command"
+    );
+    let now = rig.now;
+    rig.send(Event::X11(X11Event::Done {
+        id: new_id,
+        at: now,
+    }));
+    assert_eq!(rig.core.widget_status(), WidgetStatus::Idle);
+    assert!(!rig.core.is_working());
 }

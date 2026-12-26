@@ -13,7 +13,7 @@ use std::{
 
 use dilo::{
     core::Generation,
-    labels::{Label, Target},
+    labels::{Label, Rect, Target},
     x11::{X11, X11Error, input::Input, overlay::Overlay},
 };
 use x11rb::{
@@ -539,6 +539,106 @@ fn overlay_passes_clicks_through_and_input_click_hits_target() {
     );
     overlay.clear().unwrap();
     let _ = conn.destroy_window(target);
+}
+
+#[test]
+fn overlay_draws_labels_and_typed_box_immediately_without_compositor() {
+    let Some((_guard, display)) = private_display() else {
+        return;
+    };
+    let (conn, screen_num) = display.connect();
+    let root = conn.setup().roots[screen_num].root;
+    let screen = &conn.setup().roots[screen_num];
+    let backdrop = conn.generate_id().unwrap();
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        backdrop,
+        root,
+        0,
+        0,
+        screen.width_in_pixels,
+        screen.height_in_pixels,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        COPY_FROM_PARENT,
+        &CreateWindowAux::new()
+            .override_redirect(1)
+            .background_pixel(0x20_40_80),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    conn.map_window(backdrop).unwrap().check().unwrap();
+    conn.flush().unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    let x = X11::connect_display(Some(&display.name)).expect("X11 connect");
+    let overlay = Overlay::new(&x).expect("ARGB overlay");
+
+    let capture = |x: i16, y: i16, width: u16, height: u16| -> Vec<[u8; 3]> {
+        let reply = conn
+            .get_image(ImageFormat::Z_PIXMAP, root, x, y, width, height, u32::MAX)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(
+            reply.data.len(),
+            usize::from(width) * usize::from(height) * 4
+        );
+        reply
+            .data
+            .chunks_exact(4)
+            .map(|pixel| [pixel[2], pixel[1], pixel[0]])
+            .collect()
+    };
+
+    let label_rect = Rect {
+        x: 200,
+        y: 180,
+        width: 120,
+        height: 80,
+    };
+    overlay
+        .draw(
+            &[Label {
+                number: 7,
+                rect: label_rect,
+                target: Target::Point,
+            }],
+            None,
+        )
+        .unwrap();
+    // No Expose or other event is handled between draw() and this capture.
+    let label_pixels = capture(190, 170, 46, 46);
+    let white = label_pixels
+        .iter()
+        .filter(|pixel| pixel.iter().all(|channel| *channel >= 200))
+        .count();
+    assert!(
+        white >= 10,
+        "label digit was not visible right after draw(): {white} white pixels"
+    );
+
+    overlay.draw_box("hola").unwrap();
+    let box_pixels = capture(680, 28, 560, 46);
+    let box_white = box_pixels
+        .iter()
+        .filter(|pixel| pixel.iter().all(|channel| *channel >= 200))
+        .count();
+    assert!(
+        box_white >= 20,
+        "typed box text was not visible right after draw_box(): {box_white} white pixels"
+    );
+    let old_label_pixels = capture(198, 178, 30, 30);
+    let black = old_label_pixels
+        .iter()
+        .filter(|pixel| pixel.iter().all(|channel| *channel < 20))
+        .count();
+    assert_eq!(
+        black, 0,
+        "draw_box kept the old label shape, leaving black pixels without a compositor"
+    );
+    let _ = conn.destroy_window(backdrop);
 }
 
 #[test]

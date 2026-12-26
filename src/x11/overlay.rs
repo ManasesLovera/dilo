@@ -30,6 +30,9 @@ pub struct Overlay<'a> {
     frame: RefCell<CachedFrame>,
     /// Screen area that currently holds drawn pixels, for clearing and Expose.
     content: Cell<Option<Rect>>,
+    /// Bounding shape rectangles for labels/notice and the optional typed box.
+    base_shape: RefCell<Vec<Rectangle>>,
+    box_shape: RefCell<Option<Vec<Rectangle>>>,
 }
 
 fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
@@ -53,6 +56,58 @@ fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
         (Some(rect), None) | (None, Some(rect)) => Some(rect),
         (None, None) => None,
     }
+}
+
+fn circle_rects(cx: f64, cy: f64, radius: f64) -> Vec<Rectangle> {
+    let top = (cy - radius).floor() as i32;
+    let bottom = (cy + radius).ceil() as i32;
+    let mut rects = Vec::new();
+    for py in top..bottom {
+        let dy = (f64::from(py) + 0.5 - cy).abs();
+        if dy >= radius {
+            continue;
+        }
+        let half = (radius * radius - dy * dy).max(0.0).sqrt();
+        let left = (cx - half).ceil() as i32;
+        let right = (cx + half).floor() as i32;
+        if right > left {
+            rects.push(Rectangle {
+                x: left.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                y: py.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                width: u16::try_from(right - left).unwrap_or(0),
+                height: 1,
+            });
+        }
+    }
+    rects
+}
+
+fn label_radius(text: &str) -> f64 {
+    let Ok(surface) = ImageSurface::create(Format::ARgb32, 1, 1) else {
+        return 13.0;
+    };
+    let Ok(cr) = Context::new(&surface) else {
+        return 13.0;
+    };
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(14.0);
+    cr.text_extents(text)
+        .map_or(13.0, |ext| (ext.width() * 0.5 + 7.0).max(13.0))
+}
+
+fn notice_shape(width: u16, text: &str) -> Option<Rectangle> {
+    let surface = ImageSurface::create(Format::ARgb32, 1, 1).ok()?;
+    let cr = Context::new(&surface).ok()?;
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(18.0);
+    let ext = cr.text_extents(text).ok()?;
+    let box_w = (ext.width() + 28.0).min(f64::from(width) - 40.0).max(40.0);
+    Some(Rectangle {
+        x: 20,
+        y: 20,
+        width: u16::try_from(box_w.ceil() as i32).unwrap_or(0),
+        height: 44,
+    })
 }
 
 fn expand(rect: Rect, by: i32) -> Rect {
@@ -130,7 +185,7 @@ impl<'a> Overlay<'a> {
         let width = screen.width_in_pixels;
         let height = screen.height_in_pixels;
         let stride = width as usize * 4;
-        Ok(Self {
+        let overlay = Self {
             x,
             window,
             colormap,
@@ -141,7 +196,34 @@ impl<'a> Overlay<'a> {
                 pixels: vec![0; stride * height as usize],
             }),
             content: Cell::new(None),
-        })
+            base_shape: RefCell::new(Vec::new()),
+            box_shape: RefCell::new(None),
+        };
+        overlay.apply_bounding()?;
+        Ok(overlay)
+    }
+
+    /// Clips the window to the visible labels, notice or typed box with SHAPE, so
+    /// transparent pixels show no black box without a compositor.
+    fn apply_bounding(&self) -> Result<()> {
+        let mut rects = self.base_shape.borrow().clone();
+        if let Some(box_shape) = self.box_shape.borrow().as_ref() {
+            rects.extend(box_shape.iter().copied());
+        }
+        self.x
+            .conn
+            .shape_rectangles(
+                x11rb::protocol::shape::SO::SET,
+                x11rb::protocol::shape::SK::BOUNDING,
+                ClipOrdering::UNSORTED,
+                self.window,
+                0,
+                0,
+                &rects,
+            )?
+            .check()?;
+        self.x.conn.flush()?;
+        Ok(())
     }
 
     pub fn window(&self) -> Window {
@@ -213,6 +295,11 @@ impl<'a> Overlay<'a> {
         let Some(dirty) = dirty else {
             return Ok(());
         };
+        // Enlarge the shape before uploading pixels: without a compositor the
+        // server discards pixels outside the current bounding shape.
+        *self.base_shape.borrow_mut() = self.content_shape(labels, notice);
+        *self.box_shape.borrow_mut() = None;
+        self.apply_bounding()?;
         self.draw_region(dirty, labels, notice)?;
         self.content.set(new_content);
         Ok(())
@@ -300,6 +387,28 @@ impl<'a> Overlay<'a> {
         Ok(())
     }
 
+    /// Bounding shape rectangles for labels and an optional notice at the current font.
+    fn content_shape(&self, labels: &[Label], notice: Option<&str>) -> Vec<Rectangle> {
+        let mut rects = Vec::new();
+        for label in labels {
+            let text = label.number.to_string();
+            let radius = label_radius(&text);
+            let cx = (label.rect.x as f64 + radius)
+                .min(f64::from(self.width) - radius)
+                .max(radius);
+            let cy = (label.rect.y as f64 + radius)
+                .min(f64::from(self.height) - radius)
+                .max(radius);
+            rects.extend(circle_rects(cx, cy, radius));
+        }
+        if let Some(text) = notice
+            && let Some(rect) = notice_shape(self.width, text)
+        {
+            rects.push(rect);
+        }
+        rects
+    }
+
     /// Draws the small typed-command box near the top of the screen. The overlay
     /// keeps its empty input region, so the active window does not change.
     pub fn draw_box(&self, text: &str) -> Result<()> {
@@ -354,6 +463,18 @@ impl<'a> Overlay<'a> {
         surface.flush();
         let stride = surface.stride() as usize;
         let data = surface.data().map_err(|e| X11Error::Reply(e.to_string()))?;
+        // The box replaces any labels; clear their shape rectangles too and set
+        // the box shape before uploading its pixels.
+        *self.base_shape.borrow_mut() = Vec::new();
+        *self.box_shape.borrow_mut() = box_rect.map(|rect| {
+            vec![Rectangle {
+                x: (rect.x + 2).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                y: (rect.y + 2).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                width: rect.width.saturating_sub(4) as u16,
+                height: rect.height.saturating_sub(4) as u16,
+            }]
+        });
+        self.apply_bounding()?;
         self.upload(&data, stride)?;
         self.frame.replace(CachedFrame {
             stride,

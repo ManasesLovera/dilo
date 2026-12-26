@@ -9,6 +9,8 @@
 //! primary_language = "es"       # or "en"; wins if nothing else decides
 //! microphone = "Headset"      # default: follow the system input
 //! wake_word = true            # false: only Super+Space activates voice commands
+//! floating_logo = true        # small logo at top center of the primary monitor
+//! floating_logo_scale = 2     # whole number 1 to 8; 2 draws the logo at 64x64
 //!
 //! [apps]
 //! navegador = "google-chrome" # Chrome always gets --force-renderer-accessibility
@@ -124,6 +126,10 @@ pub struct Config {
     pub microphone: Option<String>,
     /// Whether the wake phrase "dilo" or "hey dilo" can activate listening while idle.
     pub wake_word: bool,
+    /// Whether the small floating logo widget is shown.
+    pub floating_logo: bool,
+    /// Integer multiplier for the floating logo (2 draws 64x64).
+    pub floating_logo_scale: u32,
     pub apps: Apps,
     /// By lowercase window class; see [`Config::keys_for`].
     keys: BTreeMap<String, KeyMap>,
@@ -206,6 +212,8 @@ impl Default for Config {
             primary_language: Lang::Es,
             microphone: None,
             wake_word: true,
+            floating_logo: true,
+            floating_logo_scale: 2,
             apps,
             keys: BTreeMap::new(),
             default_keys,
@@ -343,6 +351,14 @@ impl Config {
                 "wake_word" => match value.as_bool() {
                     Some(enabled) => config.wake_word = enabled,
                     None => errors.add(name, "expected true or false"),
+                },
+                "floating_logo" => match value.as_bool() {
+                    Some(enabled) => config.floating_logo = enabled,
+                    None => errors.add(name, "expected true or false"),
+                },
+                "floating_logo_scale" => match value.as_integer() {
+                    Some(scale @ 1..=8) => config.floating_logo_scale = scale as u32,
+                    _ => errors.add(name, "expected a whole number from 1 to 8"),
                 },
                 "apps" => config.parse_apps(value, &mut errors),
                 "keys" => config.parse_keys(value, &mut errors),
