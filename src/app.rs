@@ -1935,6 +1935,34 @@ fn chord_names(chord: &Chord) -> Vec<String> {
     names
 }
 
+/// Runs synthetic pointer input at a root position, temporarily clearing the
+/// widget's input region when that position is over it so the app below gets it.
+fn input_through_widget(
+    widget: Option<&FloatingLogo<'_>>,
+    x: i32,
+    y: i32,
+    action: impl FnOnce() -> x11::Result<()>,
+) -> x11::Result<()> {
+    let Some(widget) = widget.filter(|widget| widget.covers_screen_point(x, y)) else {
+        return action();
+    };
+    if let Err(error) = widget.suspend_input() {
+        let _ = widget.restore_input();
+        return Err(error);
+    }
+    let performed = action();
+    // XTEST queues pointer events asynchronously; keep the widget's input
+    // region empty until the server has routed them to the app below.
+    if performed.is_ok() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let restored = widget.restore_input();
+    match (performed, restored) {
+        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn perform_input(
     input: &X11Input,
@@ -1948,30 +1976,13 @@ fn perform_input(
 ) -> PerformOutcome {
     let result = match action {
         Input::Click { x: px, y: py } => {
-            // A synthetic click under the widget must reach the app below it.
-            let Some(widget) = widget.filter(|widget| widget.covers_screen_point(*px, *py)) else {
-                return match input.click(*px, *py, 1) {
-                    Ok(()) => PerformOutcome::Done,
-                    Err(error) => PerformOutcome::Failed(error.to_string()),
-                };
-            };
-            if let Err(error) = widget.suspend_input() {
-                return PerformOutcome::Failed(error.to_string());
-            }
-            let clicked = input.click(*px, *py, 1);
-            // XTEST queues pointer events asynchronously; keep the widget's input
-            // region empty until the server has routed them to the app below.
-            if clicked.is_ok() {
-                thread::sleep(Duration::from_millis(25));
-            }
-            let restored = widget.restore_input();
-            match (clicked, restored) {
-                (Err(error), _) | (Ok(()), Err(error)) => Err(error),
-                (Ok(()), Ok(())) => Ok(()),
-            }
+            input_through_widget(widget, *px, *py, || input.click(*px, *py, 1))
         }
         Input::Press(key) => input.command_key(*key),
-        Input::Scroll(scroll) => input.scroll(*scroll),
+        Input::Scroll(scroll) => match input.pointer_position() {
+            Ok((x, y)) => input_through_widget(widget, x, y, || input.scroll(*scroll)),
+            Err(error) => Err(error),
+        },
         Input::Type(text) => {
             return match input.type_text(&text.0, generation, request_generation, ui.active_window)
             {

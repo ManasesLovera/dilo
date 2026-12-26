@@ -866,6 +866,30 @@ fn stop_clean(dilo: &mut Proc) {
     assert!(exit.success(), "dilo should exit cleanly, got {exit:?}");
 }
 
+fn count_log_matches(log: &Path, needle: &str) -> usize {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+fn wait_log_count(log: &Path, needle: &str, count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found = count_log_matches(log, needle);
+        if found >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "log had {found} matches for {needle:?}, expected {count}: {}",
+            fs::read_to_string(log).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn wait_log_contains(log: &Path, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1458,6 +1482,23 @@ fn run_private() {
         "Listening changed the active window"
     );
     save_screenshot(&display, "listening.png");
+
+    // Wheel input while the pointer rests on the widget reaches the app below,
+    // in both Spanish and English.
+    let scroll_line = format!("scroll down {logo_click_x} {logo_click_y}");
+    fs::write(&log, "").unwrap();
+    assert_eq!(command_ok(&socket_path, "baja"), "scroll: ok");
+    wait_log_count(&log, &scroll_line, 1, Duration::from_secs(5));
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&log, "").unwrap();
+    assert_eq!(command_ok(&socket_path, "scroll down"), "scroll: ok");
+    wait_log_count(&log, &scroll_line, 1, Duration::from_secs(5));
+    assert_eq!(input_focus(&conn), focus_before, "scroll changed focus");
+    assert_eq!(
+        active_window(&conn, root),
+        active_before,
+        "scroll changed the active window"
+    );
 
     // Transparent area inside the widget window still passes clicks in Listening.
     fs::write(&log, "").unwrap();

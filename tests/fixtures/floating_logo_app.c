@@ -40,6 +40,16 @@ static gboolean on_press(GtkWidget *widget, GdkEventButton *event, gpointer data
     return FALSE;
 }
 
+static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, gpointer data) {
+    (void)widget;
+    (void)data;
+    const char *direction = event->direction == GDK_SCROLL_UP     ? "up"
+                            : event->direction == GDK_SCROLL_DOWN ? "down"
+                                                                  : "other";
+    log_line("scroll %s %.0f %.0f", direction, event->x_root, event->y_root);
+    return FALSE;
+}
+
 static gboolean on_button_clicked(GtkButton *button, gpointer data) {
     (void)button;
     (void)data;
@@ -106,9 +116,10 @@ int main(int argc, char **argv) {
         gtk_widget_grab_focus(widget);
     } else {
         GtkWidget *area = gtk_drawing_area_new();
-        gtk_widget_add_events(area, GDK_BUTTON_PRESS_MASK);
+        gtk_widget_add_events(area, GDK_BUTTON_PRESS_MASK | GDK_SCROLL_MASK);
         g_signal_connect(area, "draw", G_CALLBACK(on_draw), NULL);
         g_signal_connect(area, "button-press-event", G_CALLBACK(on_press), NULL);
+        g_signal_connect(area, "scroll-event", G_CALLBACK(on_scroll), NULL);
         gtk_container_add(GTK_CONTAINER(window), area);
         gtk_widget_set_can_focus(area, TRUE);
     }
