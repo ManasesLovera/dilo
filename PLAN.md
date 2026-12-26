@@ -876,7 +876,7 @@ real OpenRouter call was used.
 | 30+ minute stability | At least 30 minutes watching memory growth | 31.98 minutes (1918.6 s), sampled every 5 s while 80 command cycles ran: VmHWM stayed between 334,304 and 334,824 kB (+0.16% for the whole run); after warm-up VmRSS was 334,652 kB at 60 s, median 317,960 kB and 318,444 kB at the end (no upward trend; pages were evicted under swap pressure) | Pass for 32 minutes; 8-hour run UNVERIFIED |
 | 8-hour stability | No memory growth above 10% over 8 hours | Not run | UNVERIFIED |
 | Dependency audit | `cargo-audit` reports no vulnerability | 292 crate dependencies scanned; no vulnerability; 3 unmaintained warnings (RUSTSEC-2026-0370, 0371, 0372 via `atspi`/`zbus` 5, same as M0) | Pass with warnings |
-| Repository checks | `fmt`, `clippy -D warnings`, all tests | @@CHECKS@@ | @@CHECKS_RESULT@@ |
+| Repository checks | `fmt`, `clippy -D warnings`, all tests | `cargo fmt --all --check` and `cargo clippy --all-targets --all-features -- -D warnings` passed. `cargo test --all-features` as one command did not pass in loaded runs earlier on 2026-12-25 (load average 10 to 28 from other projects' builds): `atspi` timed out once (passed alone), `chrome_app` failed navigation in 4 of 5 logged runs (test timing fix below), and debug `voice_app` reported 5.3 to 5.7% idle CPU with 14 to 45 Vosk ticks (dev profile earshot fix below). After those fixes, every target ran once, one at a time, from 21:26 to 21:36 with load average 6.6 to 8.3: lib, bins, atspi, audio, browser, chrome_app, config_metrics, desktop, dictation_app, herdr, keys_tabs, openrouter, parser, speech, startup, state, typed_app, voice_app, x11 and doc all passed on attempt 1 with no retries. Debug `voice_app` now reported 2.024% idle CPU and 0 Vosk ticks. The single full `cargo test --all-features` command was not rerun as one green run after these fixes. | All targets passed individually; full single-command run UNVERIFIED green |
 
 ### Latency per step
 
@@ -938,3 +938,15 @@ to make a row pass.
   keeps waiting for the StatusNotifierWatcher and host.
 - Dictation now records `upload_start`, `first_byte` and `response_done` in the step
   latency log, and dictation audio records its speech timing.
+- Debug idle CPU: `earshot` now builds with `opt-level = 3` in the dev profile, so
+  the debug binary measures realistic idle CPU instead of unoptimized detector
+  overhead. A direct debug probe went from 6.1% to 2.0% of one core; release idle
+  CPU was already 1.121%. The idle test target passed alone at 2.024% and 0 Vosk
+  ticks with load average 7.46 to 6.64.
+- Chrome test navigation timing: `chrome_app_end_to_end` failed at `tests/chrome_app.rs:901`
+  in 4 of 5 loaded runs. The evidence is test timing in the XTEST navigation helper,
+  not an app or extension bug: extension labels, click and clear always passed
+  before navigation, and one run typed only `ion` into the omnibox. The test now
+  waits 500 ms after Ctrl+L, types with 20 ms between keys and waits 400 ms before
+  Enter, without changing any assertion. It passed alone in 6.09 s and again on
+  attempt 1 of the sequential suite run with load average 7.40 to 8.26.
