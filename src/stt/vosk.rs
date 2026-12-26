@@ -393,6 +393,8 @@ impl SpeechEngine for Decoder {
                 confidence: (!words.is_empty()).then_some(confidence),
                 engine: self.name(),
                 elapsed: start.elapsed(),
+                first_byte: None,
+                response_done: None,
             })
         })
     }

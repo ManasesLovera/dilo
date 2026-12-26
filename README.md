@@ -2,71 +2,251 @@
 
 A voice remote control for the Linux desktop, written in Rust.
 
-Say a short command in Spanish and it runs: show numbered labels on screen, click one
-by number, type text, press keys, scroll, switch tabs or open apps. Dilo also does
-dictation and is designed to work hands-free.
+Say a short command in Spanish or English and Dilo runs it: show numbered labels,
+click one by number, type text, press keys, scroll, switch or close tabs, open apps,
+or dictate through the cloud. Local commands use Vosk and work offline. Dilo is not
+an AI agent: commands are matched against a fixed list.
 
-Dilo is not an AI agent. No language model decides what to do: commands are matched
-against a fixed list.
+## Status and what works
 
-> **Status: early development.** M1 typed commands, M2 local voice commands
-> (Spanish and English, wake word and Super+Space) and M3 keys, typing, tabs and
-> herdr tab control work end to end in tests. Dictation and browser integration
-> are still in progress. See [PLAN.md](PLAN.md) for the design, milestones and
-> open decisions.
+Version 0.1 implements M1 to M6 of [PLAN.md](PLAN.md). Synthetic end-to-end tests on a
+private Xvfb display verify both languages for every command, cancellation, offline
+local commands, the Chrome extension, cloud dictation against a local fake server,
+settings errors, autostart entry creation and the user install command.
 
-## Planned commands
+The real Xfce session, live voice accuracy, real microphones (including unplugging the
+headset), real everyday apps, real OpenRouter calls and an 8-hour run are still
+**UNVERIFIED**. The measured results and the exact UNVERIFIED list are in section 10
+of [PLAN.md](PLAN.md). Known limits are below.
 
-| Command | Action |
-| --- | --- |
-| `etiquetas` | Show numbered labels |
-| `clic <número>` | Click a label |
-| `escribe <texto>` | Type text |
-| `dictado` | Start dictation |
-| `borra` | Delete |
-| `enter`, `tab`, `escape` | Press that key |
-| `flecha arriba`, `flecha abajo` | Press an arrow key |
-| `control c` | Press Ctrl+C |
-| `sube`, `baja` | Scroll up or down |
-| `abre <app>` | Open an app |
-| `siguiente pestaña`, `pestaña anterior` | Switch tabs |
-| `cierra pestaña` | Close the tab |
-| `para` | Cancel everything |
+## Requirements and setup
 
-## Local voice commands
+These steps target Ubuntu 26.04 with Xfce on X11. GNOME and Wayland are not supported.
 
-Voice commands run offline with Vosk; no audio leaves the laptop for them. Say
-`dilo` or `hey dilo` as the first words after silence, joined with a command
-(`dilo etiquetas`, `hey dilo etiquetas`) or followed by a short pause and the
-command. Dilo stays in Listening for 10 seconds of silence, and `para` or `stop`
-cancels at once. A longer visible number is waited for 300 ms before clicking;
-without one, Dilo does not wait.
+### Setup: packages
 
-Synthetic tests show that near-homophones such as `digo`, `digo etiquetas` and
-`hey digo` can still trigger the wake word with the small Vosk models. This is a
-documented residual risk pending live-voice testing; the measured rate is reported
-by `cargo test --test speech residual_near_homophone_false_wakes_are_reported`.
+On a fresh machine, install Xfce with Xorg, the build tools and the runtime libraries
+you approved in PLAN.md section 7:
 
-A single command must stay in one language: the small Vosk models cannot mix Spanish
-and English inside one command (for example `dilo labels` or `clic seven`). Wake
-with `dilo` or `hey dilo`, pause, and then say the English command.
-
-`Super+Space` starts listening without the wake word, and pressed again cancels.
-To use only Super+Space, set `wake_word = false` in `$XDG_CONFIG_HOME/dilo/config.toml`:
-
-```toml
-wake_word = false
+```bash
+sudo apt install --no-install-recommends xserver-xorg xfce4
+sudo apt install --no-install-recommends build-essential pkg-config clang \
+  libasound2-dev libcairo2-dev at-spi2-core gir1.2-atspi-2.0 pipewire-alsa
+sudo apt install --no-install-recommends espeak-ng   # optional, only for synthetic tests
 ```
 
-The typed-command box is no longer opened by Super+Space. Open it with `dilo box`
-and send scripted commands with `dilo cmd "etiquetas"`. While idle, Vosk is not fed
-audio during silence.
+Rust 1.97.1 and Cargo 1.97.1 are what this release was built with.
 
-Default app aliases are configured in `config.rs`. `abre` and `open` launch only
-configured aliases, without a shell. Sideboard is not in `PATH`: Dilo detects
-`~/dev/sideboard/target/release/sideboard` or `~/dev/sideboard/target/debug/sideboard`,
-and `[apps] sideboard = "/path/to/sideboard"` overrides it. Other aliases can be
-overridden the same way:
+### Setup: Vosk library and models
+
+Dilo links `libvosk.so` and reads the two small Vosk models from `~/.local/share/dilo/`.
+The archives unpack with a nested directory, and these paths are expected:
+
+```text
+~/.local/share/dilo/vosk-linux-x86_64-0.3.45/vosk-linux-x86_64-0.3.45/libvosk.so
+~/.local/share/dilo/vosk-model-small-es-0.42/vosk-model-small-es-0.42/
+~/.local/share/dilo/vosk-model-small-en-us-0.15/vosk-model-small-en-us-0.15/
+```
+
+If they are not there yet, download and unpack them there:
+
+```bash
+mkdir -p ~/.local/share/dilo && cd ~/.local/share/dilo
+curl -LO https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk-linux-x86_64-0.3.45.zip
+unzip vosk-linux-x86_64-0.3.45.zip
+curl -LO https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip
+unzip vosk-model-small-es-0.42.zip
+curl -LO https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+unzip vosk-model-small-en-us-0.15.zip
+```
+
+`build.rs` finds libvosk automatically there; `VOSK_LIB_DIR=/path/to/dir` overrides it
+at build time.
+
+### Setup: choose Xfce at login
+
+Log out, choose the **Xfce** session on the login screen, and log in. GNOME stays
+installed. Dilo's X11 overlay, global hotkey and XTEST input need an X11 session.
+
+The real Xfce login, both monitors, sound and the status icon area are UNVERIFIED on
+this laptop; see the first live test checklist below.
+
+### Setup: accessibility
+
+Turn on desktop accessibility for this user (and restart your apps afterwards):
+
+```bash
+gsettings set org.gnome.desktop.interface toolkit-accessibility true
+```
+
+Without it, AT-SPI exposes no clickable elements and Dilo falls back to the numbered
+grid. Chrome also needs `--force-renderer-accessibility`: Dilo's `chrome` and
+`navegador` aliases add it automatically. Some apps check `org.a11y.Status` as well;
+if an app exposes nothing in Xfce, the grid still works.
+
+### Setup: build and install
+
+From the repository root:
+
+```bash
+cargo build --release
+target/release/dilo install
+```
+
+`dilo install` copies the running binary to `~/.local/bin/dilo` and copies
+`libvosk.so` to `~/.local/lib/dilo/libvosk.so`. The binary's runtime path includes
+`$ORIGIN/../lib/dilo`, so the installed copy keeps libvosk findable even if the
+build directory moves. Add `~/.local/bin` to `PATH` if it is not already there:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"   # add to your shell profile
+```
+
+The install command only installs files under your home directory; it does not
+enable autostart.
+
+### Setup: Chrome extension
+
+Install the native messaging host manifest, then load the extension in Chrome:
+
+```bash
+dilo install-native-host
+```
+
+It writes `com.manaseslovera.dilo.json` and the `dilo-native-host` launcher into
+`$XDG_CONFIG_HOME/google-chrome/NativeMessagingHosts` (normally
+`~/.config/google-chrome/NativeMessagingHosts`) and prints the manifest path.
+`--dir <directory>` writes elsewhere. Then open `chrome://extensions`, enable
+Developer mode, choose **Load unpacked**, and select the `extension/` folder.
+
+The extension has the fixed ID `kdchdaofgggjglobnkgpfcdfjdpcnnno` and asks only for
+`nativeMessaging`. Chrome must be started with `--force-renderer-accessibility`;
+`abre chrome`, `open chrome`, `abre navegador` and `open navegador` do this for you.
+If you start Chrome from a desktop launcher, add
+`--force-renderer-accessibility` to your user-level launcher too (do not edit system
+files).
+
+`dilo native-host <origin>` is the relay Chrome starts; do not run it by hand. It
+accepts only the Dilo extension origin and refuses every other extension ID.
+
+### Setup: API key for cloud dictation
+
+Cloud dictation uses OpenRouter. Export the key in the environment that starts Dilo,
+never in the repository:
+
+```bash
+export OPENROUTER_API_KEY="sk-or-..."   # put this in your session environment, not in git
+```
+
+How to set it for the Xfce autostart session is UNVERIFIED; `.profile` or
+`.xsessionrc` often works depending on your display manager. Without a key, dictation
+shows `Dictation needs OPENROUTER_API_KEY; local commands still work`. The default
+daily cap is $0.05; the key is never printed, logged or stored by Dilo. To use a
+different environment file, start Dilo from a shell that has the key.
+
+### Setup: autostart in Xfce (optional)
+
+After installing and checking the first live test, you can start Dilo when Xfce logs
+in. Dilo does not enable this itself:
+
+```bash
+dilo install-autostart   # writes ~/.config/autostart/dilo.desktop, OnlyShowIn=XFCE;
+dilo remove-autostart    # removes that entry; running it again is harmless
+```
+
+The entry has `OnlyShowIn=XFCE;`, so GNOME and other desktops do not start it. When
+Dilo starts, it waits for microphone capture and for the status area
+(StatusNotifierWatcher and its host) if they are not ready yet, instead of failing.
+`dilo install-autostart --dir <directory>` and `dilo remove-autostart --dir
+<directory>` use another autostart directory. Startup after a real Xfce login is
+UNVERIFIED; run `dilo run` manually for the first live test.
+
+## Commands in both languages
+
+Every command has a Spanish and an English form. The fixed grammar accepts the
+command word in its own language; wake with `dilo` or `hey dilo` (or `Super+Space`),
+then say the command.
+
+| Spanish | English | Action |
+| --- | --- | --- |
+| `etiquetas` | `labels` | Show numbered labels |
+| `clic <número>` | `click <number>` | Click a label or zoom into a grid cell |
+| `escribe <texto>` | `type <text>` | Type text locally |
+| `dictado` | `dictation` | Start cloud dictation |
+| `borra` | `delete` | Delete one word |
+| `enter`, `tab`, `escape` | same | Press that key |
+| `flecha arriba` | `arrow up` | Press Arrow Up |
+| `flecha abajo` | `arrow down` | Press Arrow Down |
+| `control c` | `control c` | Press Ctrl+C |
+| `sube` | `scroll up` | Scroll up |
+| `baja` | `scroll down` | Scroll down |
+| `abre <app>` | `open <app>` | Open an app alias |
+| `siguiente pestaña` | `next tab` | Switch to the next tab |
+| `pestaña anterior` | `previous tab` | Switch to the previous tab |
+| `cierra pestaña` | `close tab` | Close the active tab at once |
+| `para` | `stop` | Cancel everything |
+
+## Voice, wake word and hotkey
+
+Local voice commands run offline with Vosk; no audio leaves the laptop for them. Say
+`dilo` or `hey dilo` as the first words after silence, joined with a command
+(`dilo etiquetas`, `hey dilo etiquetas`) or followed by a short pause and the command.
+Dilo stays in Listening for `listening_timeout_secs` of silence (10 s by default), and
+`para` or `stop` cancels at once. A number that could continue to a longer visible
+label waits 300 ms before clicking; if no longer label is visible it does not wait.
+
+`Super+Space` starts listening without the wake word; pressed again it cancels. Set
+`wake_word = false` to use only `Super+Space`; while idle, Vosk is not fed audio during
+silence. The typed-command box opens with `dilo box`; scripted commands use
+`dilo cmd "<command>"` (for example `dilo cmd "etiquetas"`). `dilo cmd` talks to the
+running instance over `$XDG_RUNTIME_DIR/dilo/command.sock` (mode 0600).
+
+The two small Vosk models hear the same audio, one per language. `para`/`stop` from
+either model always wins; if only one model matches a whole command, or both match the
+same action, it runs; for different numbers, the language that showed the current
+labels or grid wins (`etiquetas` means Spanish, `labels` means English); for other
+conflicts a fixed command beats free text, then the language of the last unambiguous
+command wins, then `primary_language` (Spanish by default). Mixing Spanish and English
+inside one command (for example `clic seven`) is not reliably supported by the fixed
+grammar; wake with `dilo` or `hey dilo`, pause, then say the command in the other
+language.
+
+Synthetic tests show that near-homophones such as `digo`, `digo etiquetas` and
+`hey digo` can still trigger the wake word with the small Vosk models. This residual
+risk is pending live-voice testing.
+
+## Settings
+
+Settings live in `$XDG_CONFIG_HOME/dilo/config.toml`, normally
+`~/.config/dilo/config.toml`. The file is optional; the example is
+[config.example.toml](config.example.toml). Copy it there if you want to edit:
+
+```bash
+mkdir -p ~/.config/dilo
+cp config.example.toml ~/.config/dilo/config.toml
+```
+
+An invalid value prints a clear message such as `dilo: config: min_confidence:
+expected a number from 0 to 1; using the default`, uses that setting's default and
+keeps applying the valid settings. A broken TOML file reports the parse error and uses
+all defaults. A missing file is not an error. Errors appear on stderr.
+
+| Setting | Default | Accepted values and meaning |
+| --- | --- | --- |
+| `listening_timeout_secs` | `10` | Whole number 1 to 600: silence before Listening returns to Idle |
+| `min_confidence` | `0.6` | Number 0 to 1: recognitions below this are ignored |
+| `end_silence_ms` | `160` | Whole number 100 to 2000: silence after speech that ends a command |
+| `primary_language` | `"es"` | `"es"` or `"en"`: wins when the two models disagree and nothing else decides |
+| `microphone` | system default | Device ID or part of its name, such as `"Headset"`; omit to follow and reconnect |
+| `wake_word` | `true` | `true` accepts `dilo` and `hey dilo`; `false` leaves only `Super+Space` |
+| `[apps]` | built-in aliases | Alias to a program string or list of a program and arguments |
+| `[keys."<class>"]` | see below | `delete_word`, `next_tab`, `previous_tab`, `close_tab` chords |
+
+Built-in app aliases include `chrome`, `navegador`, `terminal`, `editor`, `zed`,
+`spotify`, `claude`, `sideboard`, `pizarra` and `agentes`. `abre` and `open` launch
+only configured aliases, without a shell. Sideboard is detected at
+`~/dev/sideboard/target/release/sideboard` or `.../debug/sideboard` if it is not in
+`PATH`. Override an alias like this:
 
 ```toml
 [apps]
@@ -74,17 +254,12 @@ sideboard = "/opt/sideboard/sideboard"
 terminal = ["ptyxis", "--new-window"]
 ```
 
-## Keys, typing and tabs
-
-`escribe` and `type` use a second, unrestricted local Vosk pass on the same
-utterance, offline, and never type the command word. Line breaks in text become
-spaces; Dilo never presses Enter by itself. Typing stops if the active window
-changes or on `para` or `stop`.
-
-`borra` and `delete` remove one word with Ctrl+Backspace in desktop apps and Ctrl+W
-in terminals. Tab commands use Ctrl+Page_Down, Ctrl+Page_Up and Ctrl+W in desktop
-apps; Ctrl+Shift+W closes a terminal tab. Terminals are detected by window class.
-Keys can be overridden per app in `$XDG_CONFIG_HOME/dilo/config.toml`:
+Key chords are per lowercase window class or `default`; a terminal class without its
+own entry starts from the terminal defaults (`ctrl+w` delete word, `ctrl+shift+w`
+close tab). Valid chord keys are a single letter or digit, or `BackSpace`, `Delete`,
+`Tab`, `Escape`, `space`, `Home`, `End`, `Page_Up`, `Page_Down`, `Up`, `Down`, `Left`,
+`Right` and `F1` to `F12`; modifiers are `ctrl`, `shift`, `alt` and `super`. Enter is
+deliberately not accepted in a chord.
 
 ```toml
 [keys."ptyxis"]
@@ -94,82 +269,160 @@ previous_tab = "ctrl+Page_Up"
 close_tab = "ctrl+shift+w"
 ```
 
-`cierra pestaña` and `close tab` run at once without confirmation. When the active
-terminal runs herdr, tab commands control herdr's own tabs through `herdr tab`
-(`list`, `focus` and `close`), staying inside the focused tab's workspace and
-wrapping around. Dilo ties herdr to the active terminal window through its
-`_NET_WM_PID` process tree and requires exactly one herdr TUI process. Ptyxis
-shares one process and one `ptyxis-agent` across all windows and tabs, so Dilo
-cannot tie a herdr tab to the active Ptyxis window; while herdr is present in a
-Ptyxis process, tab commands show an uncertain notice, press no keys and close
-nothing. The same safe notice is used for other shared-terminal processes, or
-when herdr fails or times out.
+## Labels, grid and terminals
 
-### Chrome accessibility flag
+`etiquetas` and `labels` scan the active window through AT-SPI, number the visible
+clickable elements in reading order and draw labels in a click-through overlay above
+that window. `clic 1` and `click 1` click label 1; if there is no exact label, the
+click zooms the grid. When the app exposes nothing, the same command shows the 8 by 6
+numbered grid; clicks zoom through 4 by 3 to 3 by 3, where a click clicks the point, so
+any 20 by 20 pixel target is reachable in three grid commands.
 
-Chrome exposes no clickable elements to AT-SPI unless it is started with `--force-renderer-accessibility`. Dilo's built-in `chrome` and `navegador` app aliases include that flag, and Dilo adds it when launching any Chrome binary through an app alias (`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser` or `chrome`) unless it is already present. This is Dilo's own launcher: no system file is edited. If you start Chrome outside Dilo with your own user-level launcher, add the same flag there.
+Labels expire after `listening_timeout_secs` while idle or when the window moves,
+resizes, scrolls or loses focus; `para` and `stop` hide them and cancel pending work.
+A cold scan has a 120 ms hard deadline and returns whatever was found; if nothing was
+found the grid is shown. In terminals (`Ptyxis`, `xterm` and similar window classes)
+`etiquetas` shows a short notice instead of labels; typing, keys and scrolling still
+work there.
 
-## Planned design
+`para` and `stop` cancel everything: pending scans, typing, clicks, herdr actions and
+plain and cloud dictation. Closing a tab with `cierra pestaña` or `close tab` runs at
+once without confirmation.
 
-- **Commands:** recognized locally with Vosk, so they work offline.
-- **Dictation:** Whisper through OpenRouter, with a daily spending cap.
-- **Desktop labels:** read through AT-SPI, with a numbered grid as fallback.
-- **Web labels:** a small browser extension for Chrome and Firefox.
+## Keys, typing and tabs
 
-## Target environment
+`escribe` and `type` use a second, unrestricted local Vosk pass on the same utterance,
+offline, and never type the command word. Line breaks become spaces and Dilo never
+presses Enter by itself. Typing stops if the active window changes or on `para`/`stop`.
 
-The first version targets Ubuntu 26.04 with Xfce on X11. Wayland is out of scope.
+`borra` and `delete` remove one word with Ctrl+Backspace in desktop apps and Ctrl+W in
+terminals. Tab commands use Ctrl+Page_Down, Ctrl+Page_Up and Ctrl+W in desktop apps,
+and Ctrl+Shift+W closes a terminal tab. When the active terminal runs herdr, tab
+commands control herdr's own tabs through `herdr tab` (`list`, `focus`, `close`),
+staying in the focused tab's workspace and wrapping around. Dilo requires exactly one
+herdr TUI process in the active terminal's process tree. Ptyxis shares one process and
+one `ptyxis-agent` across windows and tabs, so Dilo cannot tie a herdr tab to the
+active Ptyxis window; while herdr is present in a Ptyxis process, tab commands show a
+safe uncertain notice, press no keys and close nothing. The same notice is used for
+other shared terminal processes or when herdr fails or times out. Real herdr tabs are
+tested with a fake `herdr` executable only.
+
+## Chrome extension and pages
+
+The extension in `extension/` numbers the visible links, buttons and inputs of the
+active tab, draws labels and activates a numbered element itself. It covers open
+shadow DOM and permitted iframes. It sends only numbers, rectangles and fixed reasons
+to Dilo, never page text or URLs. It is Manifest V3 with no build step and asks only
+for `nativeMessaging`. On pages where content scripts cannot run (such as
+`chrome://` pages) or when the extension is not connected, Dilo falls back to the
+grid. Labels painted by the extension come from the extension; `para` and `stop`
+clear them. Closing the browser does not affect Dilo, and no network port is opened.
+
+## Cloud dictation
+
+Say `dictado` or `dictation` to start, then speak; say `para` or `stop` alone (or
+press `Super+Space`) to cancel a request in flight. Local Vosk keeps listening for
+those stop words during dictation; the same words inside a sentence are sent as
+text. The recorded utterance is sent to OpenRouter `/api/v1/audio/transcriptions`
+with automatic language detection and the primary model `openai/whisper-large-v3-turbo`;
+`openai/whisper-large-v3` is the backup model on transient or malformed failures.
+The response is cleaned of tags, control characters and line breaks and typed only if
+the window that had focus when dictation started still has focus. Dilo never presses
+Enter for dictation.
+
+A daily cap of $0.05 is enforced before sending, with a local ledger at
+`$XDG_STATE_HOME/dilo/openrouter_usage.json` (normally
+`~/.local/state/dilo/openrouter_usage.json`) recording seconds, cost and request
+count. At the cap, with no key, with no network or with a provider error, Dilo shows a
+fixed overlay notice, logs only the fixed notice text and returns to local commands.
+Audio is never saved by Dilo and the API key is never printed or logged. Only the local
+fake server has been tested; real OpenRouter calls and real provider latency are
+UNVERIFIED. The approval for up to $0.05 of live testing remains unspent.
 
 ## Privacy and safety
 
-These are design requirements for the first version:
+- Local voice commands, labels, keys, typing and tabs run offline. A release check
+  under `strace` saw no `AF_INET`/`AF_INET6` syscalls during local commands.
+- Audio goes to the cloud only after `dictado`/`dictation` activation, never
+  continuously, and never before activation. Audio is not saved by default.
+- The OpenRouter key comes from `OPENROUTER_API_KEY` in the environment. It is never
+  committed, logged, printed or placed in error messages.
+- The Chrome extension sends only numbers, rectangles and fixed reasons; no page text,
+  no URLs. The native messaging relay opens no network port and accepts only the Dilo
+  extension origin. The browser socket is mode 0600 in a mode 0700 directory.
+- Dilo never presses Enter by itself after typing or dictation. Closing a tab with
+  `cierra pestaña` or `close tab` runs at once without confirmation; there is no
+  confirmation state and v1 has no command that closes windows or quits apps. The
+  tray's Quit item exits Dilo.
+- Tests never use the real microphone, the real herdr session, the user's Chrome
+  profile or the real OpenRouter API; they use synthetic speech, a fake `herdr`, a
+  temporary Chrome profile and a local fake server.
 
-- Audio goes to the cloud only after activation, never continuously.
-- Audio is not saved by default.
-- Dilo never presses Enter by itself after typing or dictation.
-- Closing a tab with `cierra pestaña` or `close tab` runs at once without
-  confirmation; other destructive actions, such as closing a window, need
-  confirmation.
+## Known limits
 
-## Chrome extension
+- Xfce on X11 only; GNOME/Wayland is unsupported. The real Xfce session, dual
+  monitors, audio routing and status icon area are UNVERIFIED.
+- Synthetic speech measures speed, not accuracy with your voice. Wake-word
+  near-homophones can trigger falsely; real voice accuracy is UNVERIFIED.
+- A single command mixing Spanish and English is not reliably supported.
+- `escribe`/`type` free text is weaker than fixed commands and was not exact for all
+  synthetic phrases; real voice accuracy is UNVERIFIED. If XTEST typing fails in a
+  specific app, the clipboard fallback is not implemented in v1.
+- Microphone switching code is kept, but headset testing is deferred; the laptop
+  internal microphone is the focus. A pinned `microphone` waits for that device.
+- Real apps are UNVERIFIED: Chrome pages use the extension when it is loaded; Ptyxis,
+  Claude Code, dani and herdr tab keys need a live check; Claude Desktop, Spotify
+  (snap) and Zed may expose no AT-SPI elements and then use the grid. Firefox is
+  postponed; the extension is for Chrome only.
+- Cloud dictation real network latency, provider routing, clips up to 10 seconds and
+  the live $0.05 cap are UNVERIFIED. Only local fake-server latency was measured.
+- The 8-hour stability run has not been done; a 30+ minute run is reported in PLAN.md.
 
-The extension in `extension/` numbers the visible links, buttons and inputs of the
-active tab, draws the labels and activates a numbered element itself. It covers
-open shadow DOM and permitted iframes. It sends only numbers, rectangles and
-fixed reasons to Dilo: no page text and no URLs. It is Manifest V3 with no build
-step and asks only for the `nativeMessaging` permission. A fixed public key in the
-manifest keeps the extension ID at `kdchdaofgggjglobnkgpfcdfjdpcnnno`; the private
-key is not in the repository.
+## First live test checklist
 
-### Installing the native messaging host
+Run these in the real Xfce session after the setup steps, with `dilo run` in a
+terminal first. Keep `para`/`stop` or `Super+Space` handy to cancel.
 
-Chrome reaches Dilo through a native messaging host that forwards messages to a
-Unix socket at `$XDG_RUNTIME_DIR/dilo/browser.sock` with mode 0600. Nothing listens
-on a network port. Install the host manifest and its launcher script with:
+### Checklist: microphones
+
+1. Start with the internal microphone: say `hey dilo etiquetas`, click a label, and
+   say `para`; repeat `Super+Space + etiquetas`.
+2. Check that the status icon shows Idle, Listening and Dictating and that Quit exits
+   Dilo cleanly.
+3. Plug in the C-Media headset while Dilo runs and repeat one command; unplug it and
+   repeat again. The internal microphone is the tested focus; headset switching is
+   deferred and UNVERIFIED.
+4. Set `wake_word = false`, restart, and confirm wake words do nothing while
+   `Super+Space` still works.
+5. Test `dictado` and `dictation` once with your key, say a short sentence, then test
+   `para` during a request; check that the text lands only in the original window.
+
+### Checklist: everyday apps
+
+| App | Try | What to confirm |
+| --- | --- | --- |
+| Chrome | `abre chrome`, load the extension, `etiquetas`, `clic 1` | Labels from the extension, click activates the element, `cierra pestaña`/`close tab` closes only the active tab; a `chrome://` page falls back to the grid |
+| Ptyxis | `abre terminal`, `etiquetas`, `escribe hola`, `borra`, `enter`, `flecha arriba` | Terminal notice instead of labels, typing/keys/delete work; with herdr running tab commands show the uncertain notice and change nothing |
+| herdr | In a terminal running one herdr TUI, `siguiente pestaña`, `pestaña anterior`, `cierra pestaña` and English forms | Real herdr tabs focus/close in the focused workspace; if Dilo cannot tie the process, it must show a notice and do nothing |
+| Claude Desktop | `etiquetas` on its window, `clic 1` | AT-SPI labels appear and click; otherwise grid works |
+| Claude Code | In its terminal, `escribe`, `borra`, `control c`, `flecha arriba`, `enter` | Text and keys reach Claude Code; `borra` removes one word; `para` cancels long typing |
+| dani | Same checks as Claude Code in its terminal | Typing, delete-word and keys work; no Enter is sent by Dilo itself |
+| Zed | `etiquetas` / `labels`, then `clic` grid path | AT-SPI labels if exposed; otherwise the 8 by 6 grid zooms and clicks the target |
+| Spotify (snap) | `etiquetas`, `clic`, `sube`, `baja` | AT-SPI labels if exposed; otherwise grid and scroll work |
+| Sideboard | `abre pizarra`, `etiquetas`, `clic` on Export or a menu | AT-SPI label click opens the menu; otherwise grid reaches the control |
+
+## Development and checks
+
+The checks are:
 
 ```bash
-dilo install-native-host
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+cargo audit
 ```
 
-It writes `com.manaseslovera.dilo.json` and the `dilo-native-host` launcher into
-`$XDG_CONFIG_HOME/google-chrome/NativeMessagingHosts`, or
-`~/.config/google-chrome/NativeMessagingHosts` when `XDG_CONFIG_HOME` is unset,
-and prints the manifest path. `--dir <directory>` writes to another directory
-instead. Then load `extension/` from `chrome://extensions` with Developer mode on.
-
-`dilo native-host <origin>` is the relay Chrome starts from that manifest; do not
-run it by hand. It accepts only the Dilo extension's origin and refuses every other
-extension ID, then relays messages between Chrome and Dilo until either side
-closes.
-
-## Roadmap
-
-| Milestone | Result |
-| --- | --- |
-| M0 | Throwaway checks of the main technical risks |
-| M1 | Desktop labels and clicks with typed commands |
-| M2 | Local voice commands and wake word |
-| M3 | Keys, typing and terminal |
-| M4 | Browser extension |
-| M5 | Cloud dictation |
-| M6 | Grid fallback, settings and autostart |
+Tests that need X11, D-Bus, audio models or Chrome skip with a clear message when
+those are missing. They use private Xvfb displays, temporary directories and
+synthetic speech; see PLAN.md section 6 and section 10 for how latency, memory and
+idle CPU were measured.

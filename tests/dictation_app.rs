@@ -1279,5 +1279,96 @@ fn run_private() {
         );
         fixture.stop();
     }
+
+    // --- Scenario E: warm-up wait stays in the upload step, not check-and-type ---
+    {
+        let dir = temp.join("scenario-e");
+        let state_home = dir.join("state");
+        fs::create_dir_all(&state_home).unwrap();
+        let log = dir.join("buffer.log");
+        fs::create_dir_all(&dir).unwrap();
+        let mut fixture = start_text_app(&text_bin, &display.name, &runtime, &log);
+        wait_active(&conn, root, fixture.pid());
+        let server = FakeServer::start(true, false, &["texto lento"]);
+        let wav = dir.join("scenario.wav");
+        let mut timeline = Timeline::new();
+        timeline.room(1000);
+        timeline.say("hey dilo", Lang::Es, 175);
+        timeline.room(350);
+        timeline.say("dictado", Lang::Es, 150);
+        timeline.room(1000);
+        timeline.say("hola mundo", Lang::Es, 150);
+        timeline.room(3000);
+        timeline.write(&wav);
+        let stderr = dir.join("dilo.stderr");
+        let mut dilo = spawn_dilo(
+            &display.name,
+            &runtime,
+            &config_home,
+            &DiloOptions {
+                wav: &wav,
+                base_url: &server.base_url,
+                key: Some(DUMMY_KEY),
+                cap: None,
+                state_home: &state_home,
+                stderr: &stderr,
+            },
+        );
+        socket_ready(&socket_path);
+        wait_models_loaded(dilo.pid());
+        assert!(
+            server.wait(|ctl| ctl.warm_visible >= 1, Duration::from_secs(10)),
+            "warm-up request did not arrive after activation"
+        );
+        // Keep the connection warming while the dictation audio is recorded.
+        thread::sleep(Duration::from_millis(4000));
+        server.release_warm();
+        wait_buffer_at_least(&log, "texto lento", Duration::from_secs(8));
+        stop_clean(&mut dilo);
+        let stderr_text = fs::read_to_string(&stderr).unwrap_or_default();
+        let offsets = first_dictation_audio_offsets(&stderr_text);
+        let upload = metric_offset(&offsets, "UploadStart");
+        let first = metric_offset(&offsets, "FirstByte");
+        let done = metric_offset(&offsets, "ResponseDone");
+        let action = metric_offset(&offsets, "ActionSent");
+        assert!(
+            first - upload >= 1000.0,
+            "warm-up wait was not in the upload step: {offsets:?}"
+        );
+        assert!(
+            action - done < 500.0,
+            "warm-up wait leaked into check-and-type: {offsets:?}"
+        );
+        println!("scenario E: slow warm-up stays in the upload step, not check-and-type");
+        fixture.stop();
+    }
     println!("dictation_app_end_to_end finished");
+}
+
+fn metric_offsets(line: &str) -> Vec<(String, f64)> {
+    line.split_whitespace()
+        .flat_map(|token| token.split(','))
+        .filter_map(|token| {
+            let (name, value) = token.split_once('+')?;
+            let value = value.strip_suffix("ms")?.parse().ok()?;
+            Some((name.to_owned(), value))
+        })
+        .collect()
+}
+
+fn first_dictation_audio_offsets(stderr: &str) -> Vec<(String, f64)> {
+    for line in stderr.lines() {
+        if line.contains("kind=dictation_audio") && line.contains("result=ok") {
+            return metric_offsets(line);
+        }
+    }
+    panic!("no dictation_audio metrics in {stderr:?}");
+}
+
+fn metric_offset(offsets: &[(String, f64)], name: &str) -> f64 {
+    offsets
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| *value)
+        .unwrap_or_else(|| panic!("missing {name} in {offsets:?}"))
 }

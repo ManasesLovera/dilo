@@ -36,6 +36,10 @@ pub struct Transcript {
     pub engine: &'static str,
     /// Time the engine took.
     pub elapsed: Duration,
+    /// Network engines: time from starting the request to the response arriving.
+    pub first_byte: Option<Duration>,
+    /// Network engines: time from starting the request to the complete body.
+    pub response_done: Option<Duration>,
 }
 
 /// Why a transcription failed. Messages must never contain audio, text or the API key.
@@ -529,6 +533,11 @@ impl Listener {
                     id: CommandId::next(),
                     generation: phrase.generation,
                     audio: Audio(phrase.audio[..end].to_vec()),
+                    times: SpeechTimes {
+                        speech_end: phrase.speech_end,
+                        silence_confirmed,
+                        stt_done: Instant::now(),
+                    },
                 });
             }
             return Ok(());

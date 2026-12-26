@@ -629,3 +629,31 @@ fn extension_labels_activates_clears_and_survives_browser_close() {
 
     *stop_http.lock().unwrap() = true;
 }
+
+#[test]
+fn extension_keeps_a_frame_after_a_slow_reply_and_recovers() {
+    if Command::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!(
+            "SKIP extension_keeps_a_frame_after_a_slow_reply_and_recovers: node is not available"
+        );
+        return;
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new("node")
+        .arg(manifest.join("tests/fixtures/extension_background_slow.js"))
+        .arg(manifest.join("extension/background.js"))
+        .output()
+        .expect("run node extension simulation");
+    assert!(
+        output.status.success(),
+        "background.js slow-frame simulation failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

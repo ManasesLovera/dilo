@@ -91,14 +91,22 @@ impl Rig {
             id: CommandId::next(),
             generation,
             text: text.map(|t| Spoken(t.into())),
+            first_byte: None,
+            response_done: None,
         }))
     }
 
     fn audio(&mut self, generation: u64) -> Vec<Action> {
+        let now = self.now;
         self.send(Event::Stt(SttEvent::DictationAudio {
             id: CommandId::next(),
             generation,
             audio: Audio(vec![0; 4]),
+            times: SpeechTimes {
+                speech_end: now,
+                silence_confirmed: now,
+                stt_done: now,
+            },
         }))
     }
 
@@ -436,7 +444,13 @@ fn dictation_types_the_text_without_line_breaks() {
 
     assert!(matches!(
         rig.audio(0)[..],
-        [Action::Io(IoRequest::Transcribe { .. })]
+        [
+            Action::Parsed {
+                kind: "dictation_audio",
+                ..
+            },
+            Action::Io(IoRequest::Transcribe { .. })
+        ]
     ));
     let actions = rig.transcribed(0, Some("hola\nmundo\n"));
     assert_eq!(

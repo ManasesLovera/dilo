@@ -9,7 +9,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, Sender, SyncSender},
+        mpsc::{self, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -51,7 +51,7 @@ use crate::{
         self, Listener,
         openrouter::{OpenRouterClient, OpenRouterConfig, OpenRouterError},
     },
-    tray::{self, TrayHandle},
+    tray,
     typed::{self, KeyLayout},
     x11::{self, X11, input::Input as X11Input, overlay::Overlay},
 };
@@ -165,10 +165,10 @@ fn run_inner(config: Config) -> Result<(), String> {
         .map_err(|error| format!("cannot spawn browser thread: {error}"))?;
 
     let tray_quit = incoming_tx.clone();
-    let tray: Option<TrayHandle> = match tray::spawn(move || {
+    let tray: Option<mpsc::Sender<crate::core::State>> = match tray::start(move || {
         let _ = tray_quit.send(Incoming::Quit);
     }) {
-        Ok(handle) => Some(handle),
+        Ok(states) => Some(states),
         Err(error) => {
             eprintln!("dilo: status icon unavailable: {error}");
             None
@@ -274,6 +274,25 @@ fn run_inner(config: Config) -> Result<(), String> {
                     .first()
                     .map_or("vosk", |candidate| candidate.engine);
                 metrics.set_engine(*id, engine);
+            }
+            CoreEvent::Stt(SttEvent::DictationAudio { id, times, .. }) => {
+                metrics.mark(*id, Step::SpeechEnd, times.speech_end);
+                metrics.mark(*id, Step::SilenceConfirmed, times.silence_confirmed);
+                metrics.mark(*id, Step::SttDone, times.stt_done);
+                metrics.set_engine(*id, "openrouter");
+            }
+            CoreEvent::Io(IoEvent::Transcribed {
+                id,
+                first_byte,
+                response_done,
+                ..
+            }) => {
+                if let Some(at) = first_byte {
+                    metrics.mark(*id, Step::FirstByte, *at);
+                }
+                if let Some(at) = response_done {
+                    metrics.mark(*id, Step::ResponseDone, *at);
+                }
             }
             CoreEvent::Io(IoEvent::Typed { id, .. })
             | CoreEvent::X11(X11Event::Typed { id, .. }) => {
@@ -442,7 +461,7 @@ fn route_actions(
                         metrics.mark(*id, Step::ActionSent, now);
                     }
                     IoRequest::Transcribe { id, .. } => {
-                        metrics.mark(*id, Step::ActionSent, now);
+                        metrics.mark(*id, Step::UploadStart, now);
                     }
                     IoRequest::Open { id, .. } => {
                         metrics.mark(*id, Step::ActionSent, now);
@@ -896,31 +915,52 @@ fn stt_thread(
             }
         },
     };
-    // Do not load the speech models when there is no usable capture device.
-    let deadline = Instant::now() + Duration::from_millis(800);
-    let capturing = loop {
-        match reader.status() {
-            AudioStatus::Capturing(_) => break true,
-            AudioStatus::Failed(_, _) => break false,
-            AudioStatus::Waiting => {
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+    // Do not load the speech models until audio capture works, and do not give up
+    // when the display manager starts Dilo before the audio server: keep waiting
+    // while keeping early requests for the listener. A dictation request cannot
+    // record without a microphone, so answer it with DictationFailed at once.
+    let mut pending = Vec::new();
+    let mut wait_notice = MicrophoneWait::new();
+    loop {
+        let status = reader.status();
+        if matches!(status, AudioStatus::Capturing(_)) {
+            break;
         }
-    };
-    if !capturing {
-        eprintln!("dilo: no microphone input; voice commands are disabled");
-        return;
+        if let Some(message) = wait_notice.notice(&status) {
+            eprintln!("{message}");
+        }
+        match requests.try_recv() {
+            Ok(SttRequest::StartDictation { generation }) => {
+                let _ = incoming.send(Incoming::Core(CoreEvent::Stt(SttEvent::DictationFailed {
+                    generation,
+                })));
+            }
+            Ok(request) => pending.push(request),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return,
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    let listener = match Listener::new(&config, generation) {
+    let mut listener = match Listener::new(&config, generation) {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("dilo: speech models unavailable: {error}");
             return;
         }
     };
+    for request in pending {
+        match listener.request(request) {
+            Ok(events) => {
+                for event in events {
+                    let _ = incoming.send(Incoming::Core(CoreEvent::Stt(event)));
+                }
+            }
+            Err(error) => {
+                eprintln!("dilo: speech stopped: {error}");
+                return;
+            }
+        }
+    }
     if let Some(start) = start_audio {
         start.store(true, Ordering::Release);
     }
@@ -929,6 +969,62 @@ fn stt_thread(
         let _ = incoming.send(Incoming::Core(CoreEvent::Stt(event)));
     }) {
         eprintln!("dilo: speech stopped: {error}");
+    }
+}
+
+/// The message for a microphone status, with any failure reason.
+fn waiting_for_microphone(status: &AudioStatus) -> Option<String> {
+    match status {
+        AudioStatus::Capturing(_) => None,
+        AudioStatus::Waiting => {
+            Some("dilo: waiting for microphone: no input device yet".to_owned())
+        }
+        AudioStatus::Failed(device, problem) => Some(format!(
+            "dilo: waiting for microphone: {}: {problem}",
+            device.name
+        )),
+    }
+}
+
+/// Prints the waiting message only after a short grace period, so a normal start
+/// does not print it, and prints again if the status becomes Failed with a reason.
+struct MicrophoneWait {
+    started: Instant,
+    waiting_printed: bool,
+    last_failure: Option<String>,
+}
+
+impl MicrophoneWait {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            waiting_printed: false,
+            last_failure: None,
+        }
+    }
+
+    fn notice(&mut self, status: &AudioStatus) -> Option<String> {
+        match status {
+            AudioStatus::Capturing(_) => None,
+            AudioStatus::Failed(_, _) => {
+                let message = waiting_for_microphone(status)?;
+                if self.last_failure.as_deref() == Some(message.as_str()) {
+                    return None;
+                }
+                self.last_failure = Some(message.clone());
+                Some(message)
+            }
+            AudioStatus::Waiting => {
+                if self.waiting_printed
+                    || self.last_failure.is_some()
+                    || self.started.elapsed() < Duration::from_secs(2)
+                {
+                    return None;
+                }
+                self.waiting_printed = true;
+                waiting_for_microphone(status)
+            }
+        }
     }
 }
 
@@ -945,7 +1041,7 @@ fn io_thread(
     listener: std::os::unix::net::UnixListener,
     requests: tokio_mpsc::UnboundedReceiver<IoRequest>,
     incoming: Sender<Incoming>,
-    tray: Option<TrayHandle>,
+    tray: Option<mpsc::Sender<crate::core::State>>,
     ready: SyncSender<Result<(), String>>,
     generation: Generation,
     browser_tx: Sender<BrowserTask>,
@@ -1239,13 +1335,25 @@ fn io_thread(
                                     if !ready {
                                         return;
                                     }
+                                    // The client's elapsed times start inside this call;
+                                    // start the clock here so the warm-up wait stays in
+                                    // the upload step instead of moving to check-and-type.
+                                    let request_started = Instant::now();
                                     match client.transcribe_audio(&samples).await {
                                         Ok(transcript) => {
+                                            let first_byte = transcript
+                                                .first_byte
+                                                .map(|elapsed| request_started + elapsed);
+                                            let response_done = transcript
+                                                .response_done
+                                                .map(|elapsed| request_started + elapsed);
                                             let _ = incoming_task.send(Incoming::Core(
                                                 CoreEvent::Io(IoEvent::Transcribed {
                                                     id,
                                                     generation,
                                                     text: Some(transcript.text),
+                                                    first_byte,
+                                                    response_done,
                                                 }),
                                             ));
                                         }
@@ -1270,8 +1378,8 @@ fn io_thread(
                             }
                         }
                         IoRequest::Status(state) => {
-                            if let Some(handle) = &tray {
-                                tray::set_state(handle, state);
+                            if let Some(states) = &tray {
+                                let _ = states.send(state);
                             }
                         }
                         IoRequest::Complete { id, outcome } => {
@@ -1919,5 +2027,52 @@ fn handle_x11_request(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::Device;
+
+    #[test]
+    fn waiting_message_includes_a_failure_reason() {
+        let device = Device {
+            id: "headset".into(),
+            name: "Headset".into(),
+        };
+        let failed = AudioStatus::Failed(device.clone(), "device busy".into());
+        let message = waiting_for_microphone(&failed).expect("waiting message");
+        assert!(message.contains("waiting for microphone"));
+        assert!(message.contains("Headset"));
+        assert!(message.contains("device busy"));
+        let waiting = waiting_for_microphone(&AudioStatus::Waiting).expect("waiting message");
+        assert!(waiting.contains("waiting for microphone"));
+        assert!(waiting_for_microphone(&AudioStatus::Capturing(device)).is_none());
+    }
+
+    #[test]
+    fn waiting_waits_before_printing_and_prints_a_later_failure() {
+        let device = Device {
+            id: "headset".into(),
+            name: "Headset".into(),
+        };
+        let failed = AudioStatus::Failed(device, "device busy".into());
+        let mut wait = MicrophoneWait::new();
+        assert!(wait.notice(&AudioStatus::Waiting).is_none());
+        wait.started = Instant::now() - Duration::from_secs(2);
+        let waiting = wait.notice(&AudioStatus::Waiting).expect("waiting message");
+        assert!(waiting.contains("waiting for microphone"));
+        assert!(wait.notice(&AudioStatus::Waiting).is_none());
+        let failure = wait.notice(&failed).expect("failure message");
+        assert!(failure.contains("device busy"));
+        assert!(wait.notice(&failed).is_none());
+        let mut immediate = MicrophoneWait::new();
+        assert!(
+            immediate
+                .notice(&failed)
+                .expect("failure message")
+                .contains("device busy")
+        );
     }
 }

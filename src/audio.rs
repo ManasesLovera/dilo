@@ -9,6 +9,7 @@
 //! comes back.
 
 use std::{
+    env,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -339,6 +340,9 @@ pub fn read_wav(path: &Path) -> Result<Vec<i16>, String> {
 struct ReplaySource {
     samples: Arc<Vec<i16>>,
     start: Arc<AtomicBool>,
+    /// Test hook: device appears only after this delay, to exercise waiting.
+    ready_after: Option<Duration>,
+    created: Instant,
 }
 
 struct ReplayStream {
@@ -359,6 +363,11 @@ impl Source for ReplaySource {
     type Stream = ReplayStream;
 
     fn device(&mut self, _: Option<&str>) -> Option<Device> {
+        if let Some(delay) = self.ready_after
+            && self.created.elapsed() < delay
+        {
+            return None;
+        }
         Some(Device {
             id: "fake-wav".into(),
             name: "Synthetic WAV".into(),
@@ -422,6 +431,11 @@ impl Capture {
         let source = ReplaySource {
             samples: Arc::new(samples),
             start,
+            ready_after: env::var("DILO_FAKE_WAV_WAIT_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(Duration::from_millis),
+            created: Instant::now(),
         };
         // A generous queue keeps synthetic replay intact when the test machine is
         // loaded and the STT thread briefly falls behind real time.
