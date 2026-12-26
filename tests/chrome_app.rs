@@ -609,7 +609,7 @@ fn tap_sym(conn: &RustConnection, root: Window, sym: u32) {
     if let Some(shift_code) = shift_code {
         fake_key(conn, root, 3, shift_code);
     }
-    thread::sleep(Duration::from_millis(8));
+    thread::sleep(Duration::from_millis(20));
 }
 
 fn focus_window(conn: &RustConnection, window: Window) {
@@ -658,7 +658,7 @@ fn navigate_omnibox(conn: &RustConnection, root: Window, window: Window, url: &s
             .check()
             .unwrap();
         conn.flush().unwrap();
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(300));
     }
     let ctrl = find_key(conn, 0xffe3).0;
     let l = find_key(conn, 0x6c).0;
@@ -666,11 +666,14 @@ fn navigate_omnibox(conn: &RustConnection, root: Window, window: Window, url: &s
     fake_key(conn, root, 2, l);
     fake_key(conn, root, 3, l);
     fake_key(conn, root, 3, ctrl);
-    thread::sleep(Duration::from_millis(200));
+    // The omnibox opens asynchronously; wait before typing so no character is lost.
+    thread::sleep(Duration::from_millis(500));
     for ch in url.chars() {
         let sym: u32 = Keysym::from_char(ch).into();
         tap_sym(conn, root, sym);
     }
+    // Give Chrome time to process the last character before Enter.
+    thread::sleep(Duration::from_millis(400));
     tap_sym(conn, root, 0xff0d);
 }
 
