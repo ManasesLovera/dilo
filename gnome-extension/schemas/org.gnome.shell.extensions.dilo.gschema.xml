@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.dilo" path="/org/gnome/shell/extensions/dilo/">
+    <key name="hotkey" type="s">
+      <default>''</default>
+      <summary>Hotkey that starts listening</summary>
+      <description>
+        An accelerator such as '&lt;Super&gt;space' or '&lt;Control&gt;&lt;Alt&gt;space'. Empty uses the
+        one Dilo asks for, Super+Space by default. 'disabled' turns the hotkey off.
+      </description>
+    </key>
+  </schema>
+</schemalist>

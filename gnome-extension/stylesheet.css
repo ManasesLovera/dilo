@@ -1,0 +1,62 @@
+/* Colours and sizes follow src/x11/overlay.rs and src/x11/widget.rs. */
+
+.dilo-badge {
+  background-color: rgba(20, 20, 26, 0.8);
+  border-radius: 999px;
+  color: #ffffff;
+  font-family: Sans;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.dilo-notice {
+  background-color: rgba(10, 10, 18, 0.86);
+  color: #ffffff;
+  font-family: Sans;
+  font-size: 18px;
+  font-weight: bold;
+  height: 44px;
+  padding: 0 14px;
+}
+
+.dilo-logo {
+  spacing: 4px;
+}
+
+.dilo-pill {
+  background-color: #4a4f59;
+  border-radius: 999px;
+  color: #ffffff;
+  font-family: Sans;
+  font-size: 13px;
+  font-weight: bold;
+  height: 28px;
+  padding: 0 4px 0 11px;
+  spacing: 9px;
+}
+
+.dilo-stop {
+  background-color: #e5484d;
+  border-radius: 999px;
+  height: 20px;
+  width: 20px;
+}
+
+.dilo-stop-square {
+  background-color: #ffffff;
+  height: 8px;
+  width: 8px;
+}
+
+.dilo-box {
+  background-color: rgba(15, 15, 23, 0.92);
+  border: 2px solid rgba(115, 158, 255, 0.95);
+  border-radius: 0;
+  caret-color: #739eff;
+  color: #ffffff;
+  font-family: Sans;
+  font-size: 18px;
+  height: 42px;
+  padding: 0 12px;
+  spacing: 6px;
+}
