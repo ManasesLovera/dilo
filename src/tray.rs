@@ -131,15 +131,6 @@ impl Tray for DiloTray {
         vec![logo_icon()]
     }
 
-    /// Fallback for hosts that ignore `IconPixmap`.
-    fn icon_name(&self) -> String {
-        match self.state {
-            State::Idle => "audio-input-microphone".into(),
-            State::Listening => "audio-input-microphone".into(),
-            State::Dictating => "media-record".into(),
-        }
-    }
-
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: "Dilo".into(),
@@ -279,9 +270,10 @@ mod tests {
                 })
                 .collect();
             assert_eq!(checked, [name]);
+            // Panels try icon_name before icon_pixmap, so leave it empty.
             assert!(
-                !tray.icon_name().is_empty(),
-                "fallback icon name for {name}"
+                tray.icon_name().is_empty(),
+                "icon_name must be empty for {name}"
             );
 
             let icons = tray.icon_pixmap();
