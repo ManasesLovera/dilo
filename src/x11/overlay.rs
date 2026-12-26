@@ -295,11 +295,13 @@ impl<'a> Overlay<'a> {
         let Some(dirty) = dirty else {
             return Ok(());
         };
-        self.draw_region(dirty, labels, notice)?;
-        self.content.set(new_content);
+        // Enlarge the shape before uploading pixels: without a compositor the
+        // server discards pixels outside the current bounding shape.
         *self.base_shape.borrow_mut() = self.content_shape(labels, notice);
         *self.box_shape.borrow_mut() = None;
         self.apply_bounding()?;
+        self.draw_region(dirty, labels, notice)?;
+        self.content.set(new_content);
         Ok(())
     }
 
@@ -461,13 +463,10 @@ impl<'a> Overlay<'a> {
         surface.flush();
         let stride = surface.stride() as usize;
         let data = surface.data().map_err(|e| X11Error::Reply(e.to_string()))?;
-        self.upload(&data, stride)?;
-        self.frame.replace(CachedFrame {
-            stride,
-            pixels: data.to_vec(),
-        });
-        self.content.set(box_rect.and_then(|rect| self.clip(rect)));
-        let box_shape = box_rect.map(|rect| {
+        // The box replaces any labels; clear their shape rectangles too and set
+        // the box shape before uploading its pixels.
+        *self.base_shape.borrow_mut() = Vec::new();
+        *self.box_shape.borrow_mut() = box_rect.map(|rect| {
             vec![Rectangle {
                 x: (rect.x + 2).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
                 y: (rect.y + 2).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
@@ -475,8 +474,13 @@ impl<'a> Overlay<'a> {
                 height: rect.height.saturating_sub(4) as u16,
             }]
         });
-        *self.box_shape.borrow_mut() = box_shape;
         self.apply_bounding()?;
+        self.upload(&data, stride)?;
+        self.frame.replace(CachedFrame {
+            stride,
+            pixels: data.to_vec(),
+        });
+        self.content.set(box_rect.and_then(|rect| self.clip(rect)));
         Ok(())
     }
 
