@@ -29,3 +29,8 @@ xkeysym = "0.2.1"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "registry"] }
+
+# The VAD runs on every 20 ms frame; optimize it in dev builds so tests measure
+# realistic idle CPU instead of unoptimized detector overhead.
+[profile.dev.package.earshot]
+opt-level = 3
