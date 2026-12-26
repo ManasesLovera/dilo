@@ -424,3 +424,165 @@ fn run_private() {
         "startup: waited for audio and the status area, then loaded models and registered the tray"
     );
 }
+
+const NO_MIC_ENV: &str = "DILO_STARTUP_NO_MIC_PRIVATE";
+const NO_MIC_TEST: &str = "dictation_without_microphone_fails_instead_of_sticking";
+
+#[test]
+fn dictation_without_microphone_fails_instead_of_sticking() {
+    for tool in ["Xvfb", "dbus-run-session"] {
+        if !available(tool) {
+            eprintln!("SKIP {NO_MIC_TEST}: {tool} is not available");
+            return;
+        }
+    }
+    if std::env::var_os(NO_MIC_ENV).is_none() {
+        let status = Command::new("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().expect("integration test executable"))
+            .args(["--exact", NO_MIC_TEST, "--nocapture", "--test-threads=1"])
+            .env(NO_MIC_ENV, "1")
+            .env_remove("NO_AT_BRIDGE")
+            .env_remove("AT_SPI_BUS_ADDRESS")
+            .env_remove("DBUS_STARTER_ADDRESS")
+            .env_remove("DBUS_STARTER_BUS_TYPE")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .status()
+            .expect("start private D-Bus session");
+        assert!(status.success(), "private no-microphone test failed");
+        return;
+    }
+    run_no_microphone();
+}
+
+fn run_no_microphone() {
+    let temp_guard = TempRoot::new();
+    let temp = temp_guard.0.clone();
+    let runtime = temp.join("run");
+    let config = temp.join("config");
+    let state = temp.join("state");
+    for dir in [&runtime, &config, &state] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut xvfb = Command::new("Xvfb")
+        .args([
+            "-displayfd",
+            "1",
+            "-screen",
+            "0",
+            "1280x800x24",
+            "-nolisten",
+            "tcp",
+        ])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start Xvfb");
+    let mut line = String::new();
+    let stdout = xvfb.stdout.take().expect("Xvfb displayfd output");
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("read Xvfb display number");
+    let number = line.trim();
+    assert!(!number.is_empty(), "Xvfb returned no display number");
+    let display = format!(":{number}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while x11rb::rust_connection::RustConnection::connect(Some(&display)).is_err() {
+        assert!(Instant::now() < deadline, "Xvfb display not ready");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let stderr_log = temp.join("dilo.stderr");
+    let socket_path = ipc::command_socket_path(&runtime);
+    let stderr = fs::File::create(&stderr_log).unwrap();
+    let mut dilo_cmd = Command::new(env!("CARGO_BIN_EXE_dilo"));
+    dilo_cmd
+        .arg("run")
+        .env("DISPLAY", &display)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_STATE_HOME", &state)
+        .env("PULSE_SERVER", "unix:/nonexistent-dilo-startup-e2e")
+        .env_remove("DILO_FAKE_WAV")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("NO_AT_BRIDGE")
+        .env_remove("AT_SPI_BUS_ADDRESS")
+        .env_remove("DBUS_STARTER_ADDRESS")
+        .env_remove("DBUS_STARTER_BUS_TYPE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr));
+    let mut dilo = Proc::spawn(&mut dilo_cmd, "dilo run without microphone");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(ipc::Reply::Ok { result }) = ipc::request_command(&socket_path, "para")
+            && result == "stopped"
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dilo did not answer on its command socket"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = fs::read_to_string(&stderr_log).unwrap_or_default();
+        if log.contains("waiting for microphone") {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "dilo did not report waiting for a microphone: {log:?}"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    match ipc::request_command(&socket_path, "dictado") {
+        Ok(ipc::Reply::Ok { result }) => assert_eq!(result, "dictation: ok"),
+        other => panic!("dictado without a microphone failed: {other:?}"),
+    }
+    // Dictation must fail back to Idle, not stay in Dictating: a typed key
+    // command is rejected while Dictating and works again once Idle.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match ipc::request_command(&socket_path, "enter") {
+            Ok(ipc::Reply::Ok { result }) if result == "key: ok" => break,
+            other => assert!(
+                Instant::now() < deadline,
+                "dilo stayed in Dictating without a microphone: {other:?}"
+            ),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_millis(200));
+    let log = fs::read_to_string(&stderr_log).unwrap_or_default();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("waiting for microphone"))
+            .count(),
+        1,
+        "expected one waiting message: {log:?}"
+    );
+    assert!(
+        !log.contains("no microphone input"),
+        "old give-up message still printed: {log:?}"
+    );
+
+    dilo.signal("-TERM");
+    let exit = dilo
+        .wait_timeout(Duration::from_secs(8))
+        .expect("dilo did not exit on SIGTERM");
+    assert!(exit.success(), "dilo should exit cleanly, got {exit:?}");
+    let _ = xvfb.kill();
+    let _ = xvfb.wait();
+    println!("startup: dictation without a microphone failed back to Idle");
+}

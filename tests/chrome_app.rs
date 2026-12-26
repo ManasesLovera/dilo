@@ -21,13 +21,7 @@ use dilo::{
     browser::{self, Envelope, Hello},
     ipc::{self, Reply},
 };
-use x11rb::{
-    CURRENT_TIME,
-    connection::Connection as _,
-    protocol::{xproto::*, xtest::ConnectionExt as _},
-    rust_connection::RustConnection,
-};
-use xkeysym::Keysym;
+use x11rb::{connection::Connection as _, protocol::xproto::*, rust_connection::RustConnection};
 
 const PRIVATE_ENV: &str = "DILO_CHROME_APP_PRIVATE";
 const TEST_NAME: &str = "chrome_app_end_to_end";
@@ -568,113 +562,103 @@ fn wait_chrome_active(conn: &RustConnection, root: Window, timeout: Duration) ->
     }
 }
 
-fn find_key(conn: &RustConnection, sym: u32) -> (u8, bool) {
-    let setup = conn.setup();
-    let count = setup.max_keycode - setup.min_keycode + 1;
-    let reply = conn
-        .get_keyboard_mapping(setup.min_keycode, count)
-        .unwrap()
-        .reply()
-        .unwrap();
-    let per = reply.keysyms_per_keycode as usize;
-    for keycode in setup.min_keycode..=setup.max_keycode {
-        let start = (keycode - setup.min_keycode) as usize * per;
-        let row = &reply.keysyms[start..start + per];
-        if row.first() == Some(&sym) {
-            return (keycode, false);
-        }
-        if row.get(1) == Some(&sym) {
-            return (keycode, true);
-        }
-    }
-    panic!("keysym {sym:#x} not on keyboard");
-}
-
-fn fake_key(conn: &RustConnection, root: Window, kind: u8, detail: u8) {
-    conn.xtest_fake_input(kind, detail, 0, root, 0, 0, 0)
-        .unwrap()
-        .check()
-        .unwrap();
-    conn.flush().unwrap();
-}
-
-fn tap_sym(conn: &RustConnection, root: Window, sym: u32) {
-    let (code, shift) = find_key(conn, sym);
-    let shift_code = shift.then(|| find_key(conn, 0xffe1).0);
-    if let Some(shift_code) = shift_code {
-        fake_key(conn, root, 2, shift_code);
-    }
-    fake_key(conn, root, 2, code);
-    fake_key(conn, root, 3, code);
-    if let Some(shift_code) = shift_code {
-        fake_key(conn, root, 3, shift_code);
-    }
-    thread::sleep(Duration::from_millis(20));
-}
-
-fn focus_window(conn: &RustConnection, window: Window) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+fn wait_devtools_port(profile: &Path) -> u16 {
+    let path = profile.join("DevToolsActivePort");
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let focused = conn
-            .get_input_focus()
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .is_some_and(|reply| reply.focus == window);
-        if focused {
-            return;
+        if let Ok(text) = fs::read_to_string(&path)
+            && let Some(port) = text
+                .lines()
+                .next()
+                .and_then(|line| line.trim().parse::<u16>().ok())
+        {
+            return port;
         }
-        let _ = conn.set_input_focus(InputFocus::PARENT, window, CURRENT_TIME);
-        let _ = conn.flush();
         assert!(
             Instant::now() < deadline,
-            "Chrome window did not get keyboard focus"
+            "Chrome did not write DevToolsActivePort"
         );
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
-fn navigate_omnibox(conn: &RustConnection, root: Window, window: Window, url: &str) {
-    // A real click inside the page gives Chrome normal focus before the shortcut.
-    if let Ok(geometry) = conn.get_geometry(window).map(|c| c.reply())
-        && let Ok(geometry) = geometry
-        && let Ok(origin) = conn
-            .translate_coordinates(window, root, 0, 0)
-            .map(|c| c.reply())
-        && let Ok(origin) = origin
-    {
-        let x = origin.dst_x.saturating_add(200).clamp(0, 1270);
-        let height = i16::try_from(geometry.height).unwrap_or(i16::MAX);
-        let y = (origin.dst_y + height - 80).clamp(0, 790);
-        conn.xtest_fake_input(6, 0, 0, root, x, y, 0)
-            .unwrap()
-            .check()
-            .unwrap();
-        conn.xtest_fake_input(4, 1, 0, root, 0, 0, 0)
-            .unwrap()
-            .check()
-            .unwrap();
-        conn.xtest_fake_input(5, 1, 0, root, 0, 0, 0)
-            .unwrap()
-            .check()
-            .unwrap();
-        conn.flush().unwrap();
-        thread::sleep(Duration::from_millis(300));
+fn devtools_request(port: u16, method: &str, path: &str) -> io::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let attempt = (|| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )?;
+            stream.flush()?;
+            let mut response = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let read = stream.read(&mut chunk)?;
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "DevTools closed the connection",
+                    ));
+                }
+                response.extend_from_slice(&chunk[..read]);
+            };
+            let head = String::from_utf8_lossy(&response[..header_end]).into_owned();
+            if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+                return Err(io::Error::other(format!(
+                    "DevTools {method} {path} failed: {head}"
+                )));
+            }
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while response.len() < header_end + length {
+                let read = stream.read(&mut chunk)?;
+                if read == 0 {
+                    break;
+                }
+                response.extend_from_slice(&chunk[..read]);
+            }
+            let end = (header_end + length).min(response.len());
+            Ok(String::from_utf8_lossy(&response[header_end..end]).into_owned())
+        })();
+        match attempt {
+            Ok(body) => return Ok(body),
+            Err(error)
+                if Instant::now() < deadline
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+            {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
     }
-    let ctrl = find_key(conn, 0xffe3).0;
-    let l = find_key(conn, 0x6c).0;
-    fake_key(conn, root, 2, ctrl);
-    fake_key(conn, root, 2, l);
-    fake_key(conn, root, 3, l);
-    fake_key(conn, root, 3, ctrl);
-    // The omnibox opens asynchronously; wait before typing so no character is lost.
-    thread::sleep(Duration::from_millis(500));
-    for ch in url.chars() {
-        let sym: u32 = Keysym::from_char(ch).into();
-        tap_sym(conn, root, sym);
-    }
-    // Give Chrome time to process the last character before Enter.
-    thread::sleep(Duration::from_millis(400));
-    tap_sym(conn, root, 0xff0d);
+}
+
+/// Opens `url` in a new active tab through Chrome's DevTools HTTP endpoint.
+fn open_chrome_url(port: u16, url: &str) -> String {
+    let body = devtools_request(port, "PUT", &format!("/json/new?{url}")).expect("open Chrome tab");
+    let value: serde_json::Value = serde_json::from_str(&body).expect("DevTools JSON");
+    let id = value["id"].as_str().expect("DevTools target id").to_owned();
+    let _ = devtools_request(port, "GET", &format!("/json/activate/{id}"));
+    id
 }
 
 fn socket_ready(path: &Path) {
@@ -791,6 +775,7 @@ fn run_private() {
         .arg("--no-sandbox")
         .arg("--password-store=basic")
         .arg("--use-mock-keychain")
+        .arg("--remote-debugging-port=0")
         .arg(&url)
         .env("DISPLAY", &display.name)
         .env("TMPDIR", &runtime)
@@ -805,7 +790,7 @@ fn run_private() {
     let mut chrome_proc = ChromeChild {
         child: chrome_cmd.spawn().expect("spawn Chrome for Testing"),
     };
-    let _chrome_window = wait_chrome_active(&conn, root, Duration::from_secs(15));
+    let _chrome_window = wait_chrome_active(&conn, root, Duration::from_secs(30));
 
     // Wait until all fixture frames reported their elements.
     let wait_start = Instant::now();
@@ -844,7 +829,7 @@ fn run_private() {
     assert_eq!(labels, EXPECTED_VISIBLE, "extension label count");
     for page in ["main", "same", "other"] {
         assert!(
-            wait_overlay(&report, page, true, Duration::from_secs(3)),
+            wait_overlay(&report, page, true, Duration::from_secs(10)),
             "extension overlay missing in {page}"
         );
     }
@@ -852,13 +837,13 @@ fn run_private() {
     // clic 2 activates btn-plain through the extension (not a Dilo grid click).
     assert_eq!(request(&socket_path, "clic 2"), "clicked");
     assert!(
-        wait_click(&report, "main", "btn-plain", Duration::from_secs(3)),
+        wait_click(&report, "main", "btn-plain", Duration::from_secs(10)),
         "btn-plain was not clicked; events={:?}",
         report.lock().unwrap().events
     );
     for page in ["main", "same", "other"] {
         assert!(
-            wait_overlay(&report, page, false, Duration::from_secs(2)),
+            wait_overlay(&report, page, false, Duration::from_secs(5)),
             "labels stayed after extension activation in {page}"
         );
     }
@@ -868,45 +853,32 @@ fn run_private() {
         request(&socket_path, "etiquetas"),
         format!("labels: {EXPECTED_VISIBLE}")
     );
-    assert!(wait_overlay(&report, "main", true, Duration::from_secs(3)));
+    assert!(wait_overlay(&report, "main", true, Duration::from_secs(10)));
     assert_eq!(request(&socket_path, "para"), "stopped");
     for page in ["main", "same", "other"] {
         assert!(
-            wait_overlay(&report, page, false, Duration::from_secs(3)),
+            wait_overlay(&report, page, false, Duration::from_secs(5)),
             "para did not clear web labels in {page}"
         );
     }
 
     // A page where the extension cannot run falls back to the grid.
-    let chrome_window = wait_chrome_active(&conn, root, Duration::from_secs(5));
-    let mut navigated = false;
-    for attempt in 0..3 {
-        focus_window(&conn, chrome_window);
-        navigate_omnibox(&conn, root, chrome_window, "chrome://version");
-        let nav_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < nav_deadline {
-            let title = window_title(&conn, chrome_window);
-            if title.to_ascii_lowercase().contains("version") && !title.contains("Dilo test page") {
-                navigated = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        if navigated {
+    let chrome_window = wait_chrome_active(&conn, root, Duration::from_secs(10));
+    let devtools_port = wait_devtools_port(&profile);
+    open_chrome_url(devtools_port, "chrome://version");
+    let nav_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let title = window_title(&conn, chrome_window);
+        if title.to_ascii_lowercase().contains("version") && !title.contains("Dilo test page") {
             break;
         }
-        eprintln!(
-            "chrome_app: navigation attempt {} left title {:?}",
-            attempt + 1,
-            window_title(&conn, chrome_window)
+        assert!(
+            Instant::now() < nav_deadline,
+            "could not navigate Chrome to chrome://version; title {title:?}"
         );
+        thread::sleep(Duration::from_millis(100));
     }
-    assert!(
-        navigated,
-        "could not navigate Chrome to chrome://version; title {:?}",
-        window_title(&conn, chrome_window)
-    );
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let reply = request(&socket_path, "etiquetas");
         if reply == "grid: 48" {

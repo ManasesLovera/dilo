@@ -12,6 +12,8 @@ const VERSION = 1;
 const HOST_NAME = "com.manaseslovera.dilo";
 const MAX_LABELS = 999;
 const FRAME_TIMEOUT_MS = 1000;
+/** Rejection used only by `withTimeout`, so a timeout is not mistaken for a gone frame. */
+const FRAME_TIMEOUT = Symbol("frame timeout");
 const RETRY_MS = [1000, 2000, 4000, 8000, 15000];
 const CONNECTED_MS = 2000;
 
@@ -96,21 +98,35 @@ function clearLabels(reason, notify) {
 }
 
 function withTimeout(promise, ms) {
-  const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error("timeout")), ms),
-  );
-  return Promise.race([promise, timeout]);
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(FRAME_TIMEOUT), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-/** Send `message` to one frame; resolves to null if that frame is gone. */
+/** Whether Chrome says the frame has no content script any more. */
+function frameIsGone(error) {
+  const message = String(error?.message ?? error ?? "");
+  return /Receiving end does not exist|No tab with id|No frame with id|frame was removed|tab was closed/i.test(
+    message,
+  );
+}
+
+/** Send `message` to one frame; resolves to null on timeout or a gone frame.
+ * A timeout keeps the frame registered: it may be slow, not gone. */
 async function toFrame(tabId, frameId, message) {
   try {
     return await withTimeout(
       chrome.tabs.sendMessage(tabId, message, { frameId }),
       FRAME_TIMEOUT_MS,
     );
-  } catch {
-    framesByTab.get(tabId)?.delete(frameId);
+  } catch (error) {
+    if (error !== FRAME_TIMEOUT && frameIsGone(error)) {
+      const frames = framesByTab.get(tabId);
+      frames?.delete(frameId);
+      if (frames?.size === 0) framesByTab.delete(tabId);
+    }
     return null;
   }
 }
@@ -256,12 +272,18 @@ chrome.runtime.onMessage.addListener((message, sender) => {
       connect();
       return false;
     case "unload":
-      // The top-level page is going away; forget all its frames, including
-      // subframes whose content scripts are destroyed. Pages without content
-      // scripts (for example chrome:// pages) then legitimately have no labels.
-      if (tabId !== undefined && frameId === 0) {
-        framesByTab.delete(tabId);
-        if (labels && labels.tabId === tabId) clearLabels("navigate", true);
+      // A frame is going away. The top-level page also destroys its subframes;
+      // pages without content scripts (for example chrome:// pages) then
+      // legitimately have no labels.
+      if (tabId !== undefined) {
+        if (frameId === 0) {
+          framesByTab.delete(tabId);
+          if (labels && labels.tabId === tabId) clearLabels("navigate", true);
+        } else {
+          const frames = framesByTab.get(tabId);
+          frames?.delete(frameId);
+          if (frames?.size === 0) framesByTab.delete(tabId);
+        }
       }
       return false;
     case "cleared":

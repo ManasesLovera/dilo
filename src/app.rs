@@ -917,10 +917,25 @@ fn stt_thread(
     };
     // Do not load the speech models until audio capture works, and do not give up
     // when the display manager starts Dilo before the audio server: keep waiting
-    // while keeping early requests for the listener.
+    // while keeping early requests for the listener. A dictation request cannot
+    // record without a microphone, so answer it with DictationFailed at once.
     let mut pending = Vec::new();
-    while !matches!(reader.status(), AudioStatus::Capturing(_)) {
+    let mut announced = false;
+    loop {
+        let status = reader.status();
+        if matches!(status, AudioStatus::Capturing(_)) {
+            break;
+        }
+        if !announced && let Some(message) = waiting_for_microphone(&status) {
+            eprintln!("{message}");
+            announced = true;
+        }
         match requests.try_recv() {
+            Ok(SttRequest::StartDictation { generation }) => {
+                let _ = incoming.send(Incoming::Core(CoreEvent::Stt(SttEvent::DictationFailed {
+                    generation,
+                })));
+            }
             Ok(request) => pending.push(request),
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => return,
@@ -955,6 +970,20 @@ fn stt_thread(
         let _ = incoming.send(Incoming::Core(CoreEvent::Stt(event)));
     }) {
         eprintln!("dilo: speech stopped: {error}");
+    }
+}
+
+/// The one message printed while waiting for a microphone, with any failure reason.
+fn waiting_for_microphone(status: &AudioStatus) -> Option<String> {
+    match status {
+        AudioStatus::Capturing(_) => None,
+        AudioStatus::Waiting => {
+            Some("dilo: waiting for microphone: no input device yet".to_owned())
+        }
+        AudioStatus::Failed(device, problem) => Some(format!(
+            "dilo: waiting for microphone: {}: {problem}",
+            device.name
+        )),
     }
 }
 
@@ -1250,7 +1279,6 @@ fn io_thread(
                                 let incoming_task = incoming.clone();
                                 let samples = audio.0;
                                 let task = tokio::spawn(async move {
-                                    let request_started = Instant::now();
                                     let ready = loop {
                                         let current = *status.borrow_and_update();
                                         match current {
@@ -1266,6 +1294,10 @@ fn io_thread(
                                     if !ready {
                                         return;
                                     }
+                                    // The client's elapsed times start inside this call;
+                                    // start the clock here so the warm-up wait stays in
+                                    // the upload step instead of moving to check-and-type.
+                                    let request_started = Instant::now();
                                     match client.transcribe_audio(&samples).await {
                                         Ok(transcript) => {
                                             let first_byte = transcript
@@ -1954,5 +1986,27 @@ fn handle_x11_request(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::Device;
+
+    #[test]
+    fn waiting_message_includes_a_failure_reason() {
+        let device = Device {
+            id: "headset".into(),
+            name: "Headset".into(),
+        };
+        let failed = AudioStatus::Failed(device.clone(), "device busy".into());
+        let message = waiting_for_microphone(&failed).expect("waiting message");
+        assert!(message.contains("waiting for microphone"));
+        assert!(message.contains("Headset"));
+        assert!(message.contains("device busy"));
+        let waiting = waiting_for_microphone(&AudioStatus::Waiting).expect("waiting message");
+        assert!(waiting.contains("waiting for microphone"));
+        assert!(waiting_for_microphone(&AudioStatus::Capturing(device)).is_none());
     }
 }
