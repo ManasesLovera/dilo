@@ -177,7 +177,7 @@ jobs:
           log="$RUNNER_TEMP/test.log"
           [[ -f $log ]] || exit 0
           skipped=$(grep -aE 'SKIP|skipping ' "$log" | sort -u || true)
-          ignored=$(grep -aE '^test .*ignored' "$log" | sort -u || true)
+          ignored=$(grep -aE '^test .* ... ignored' "$log" | sort -u || true)
           {
             echo '### Skipped tests (missing dependency)'
             printf '\n```text\n%s\n```\n\n' "${skipped:-none}"
