@@ -319,9 +319,13 @@ export class Input {
         // barrier, and a long one is then enough pressure to open the overview. Step
         // off the edge first.
         const [px, py] = global.get_pointer();
-        if (Main.layoutManager.monitors.some(m => (px === m.x && py >= m.y &&
-            py < m.y + m.height) || (py === m.y && px >= m.x && px < m.x + m.width)))
-            await this._motion(call, px + 1, py + 1);
+        const m = Main.layoutManager.monitors.find(m =>
+            px >= m.x && px < m.x + m.width && py >= m.y && py < m.y + m.height);
+        if (m && (px === m.x || py === m.y)) {
+            // Toward the inside: a point off the monitor cannot be reached.
+            await this._motion(call, px + (px < m.x + m.width - 1 ? 1 : -1),
+                py + (py < m.y + m.height - 1 ? 1 : -1));
+        }
         await this._motion(call, x, y);
         if (pressedState() & HELD)
             throw new DiloError('InputBlocked', `held after the motion: ${pressedState() & HELD}`);

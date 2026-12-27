@@ -6,6 +6,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const NAME = 'com.manaseslovera.DiloTest.Helper';
 const INTERFACE = `<node><interface name="${NAME}">
+  <method name="Warp"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="Pointer"><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
   <method name="Minimize"/>
   <method name="Settle"><arg type="b" direction="out"/></method>
   <method name="Drawn"><arg type="u" direction="out"/></method>
@@ -31,6 +33,15 @@ export default class Helper {
         Main.overview.disconnect(this._showingId);
         Gio.DBus.session.unown_name(this._name);
         this._object.unexport();
+    }
+
+    /** Puts the pointer somewhere without moving it there, past any barrier. */
+    Warp(x, y) {
+        global.stage.context.get_backend().get_default_seat().warp_pointer(x, y);
+    }
+
+    Pointer() {
+        return global.get_pointer().slice(0, 2);
     }
 
     Minimize() {

@@ -417,6 +417,28 @@ fn run_private(root: &Path) {
         session.ok("para");
     }
 
+    println!("case click with the pointer in a corner");
+    let app = session.start_app("4.0", "wayland", "corners");
+    let clicks = || app.read().lines().filter(|line| *line == "CLICKED").count();
+    // The corners on the top and left edges of the 1280x800 monitor.
+    for (done, (x, y)) in [("0", "0"), ("1279", "0"), ("0", "799")]
+        .into_iter()
+        .enumerate()
+    {
+        let count = session.labels();
+        assert!(helper("Warp", &[x, y]).status.success());
+        // The warp takes effect a moment later.
+        wait_for(&format!("the pointer at {x},{y}"), || {
+            let output = helper("Pointer", &[]);
+            (String::from_utf8_lossy(&output.stdout).trim() == format!("({x}, {y})")).then_some(())
+        });
+        session.ok(&format!("clic {count}"));
+        wait_for(&format!("a click from {x},{y}"), || {
+            (clicks() > done).then_some(())
+        });
+    }
+    drop(app);
+
     println!("case focus change while typing");
     let app = session.start_app("4.0", "wayland", "focus");
     let long = "a".repeat(3000);
