@@ -374,11 +374,13 @@ fn run_private(root: &Path) {
             })
             .map(|e| e.path())
     });
-    wait_for("the helper extension", || {
-        helper("Drawn", &[]).status.success().then_some(())
-    });
     // The startup animation and the overview must be over.
-    thread::sleep(Duration::from_secs(3));
+    wait_for("a settled Shell", || {
+        let output = helper("Settle", &[]);
+        String::from_utf8_lossy(&output.stdout)
+            .starts_with("(true")
+            .then_some(())
+    });
 
     let session = Session {
         root: root.to_path_buf(),

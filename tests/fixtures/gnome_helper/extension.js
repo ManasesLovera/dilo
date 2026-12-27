@@ -7,6 +7,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const NAME = 'com.manaseslovera.DiloTest.Helper';
 const INTERFACE = `<node><interface name="${NAME}">
   <method name="Minimize"/>
+  <method name="Settle"><arg type="b" direction="out"/></method>
   <method name="Drawn"><arg type="u" direction="out"/></method>
 </interface></node>`;
 
@@ -21,19 +22,26 @@ export default class Helper {
         this._object = Gio.DBusExportedObject.wrapJSObject(INTERFACE, this);
         this._object.export(Gio.DBus.session, '/com/manaseslovera/DiloTest/Helper');
         this._name = Gio.DBus.session.own_name(NAME, Gio.BusNameOwnerFlags.NONE, null, null);
-        // The Shell starts in the overview, which has the keyboard.
-        this._startupId = Main.layoutManager.connect('startup-complete',
-            () => Main.overview.hide());
     }
 
     disable() {
-        Main.layoutManager.disconnect(this._startupId);
         Gio.DBus.session.unown_name(this._name);
         this._object.unexport();
     }
 
     Minimize() {
         global.display.focus_window?.minimize();
+    }
+
+    /** Closes the overview, which the Shell starts in. True once windows can get focus. */
+    Settle() {
+        const {overview, layoutManager} = Main;
+        if (layoutManager._startingUp || overview.animationInProgress)
+            return false;
+        if (!overview.visible)
+            return true;
+        overview.hide();
+        return false;
     }
 
     Drawn() {
