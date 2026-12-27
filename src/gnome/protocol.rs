@@ -275,7 +275,7 @@ mod tests {
         };
         assert_eq!(info.geometry, frame);
         let surface = info.surface.unwrap();
-        assert_eq!(surface.origin(frame, 852, 652), Some((-152, 100)));
+        assert_eq!(surface.origin(frame, (0, 0, 852, 652)), Some((-152, 100)));
     }
 
     #[test]

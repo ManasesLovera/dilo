@@ -425,8 +425,8 @@ impl AtspiScanner {
         let placement = match window.surface {
             Some(surface) => {
                 let extents = window_extents(self.connection.connection(), &accessible_window);
-                let (_, _, width, height) = within(deadline, extents).await??;
-                let origin = match surface.origin(window.geometry, width, height) {
+                let own = within(deadline, extents).await??;
+                let origin = match surface.origin(window.geometry, own) {
                     Some(origin) => origin,
                     // With several windows, a size that does not fit means that this
                     // may be another window than the one the desktop reported.
@@ -1037,7 +1037,7 @@ mod tests {
         };
         let placement = Placement {
             surface,
-            origin: surface.origin(window, 120, 70).unwrap(),
+            origin: surface.origin(window, (0, 0, 120, 70)).unwrap(),
         };
         let elements = vec![element("/shadow", 5), element("/inside", 60)];
         let labels = placed_labels(window, Some(placement), elements);

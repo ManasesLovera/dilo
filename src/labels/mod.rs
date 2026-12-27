@@ -64,19 +64,41 @@ pub struct Surface {
 impl Eq for Surface {}
 
 impl Surface {
-    /// The desktop position of the application's (0, 0), found by comparing the size
-    /// it reports for its window with the visible `frame` and with the buffer. `None`
-    /// if the size fits neither.
-    pub fn origin(&self, frame: Rect, width: i32, height: i32) -> Option<(i32, i32)> {
-        let fits = |rect: Rect| {
-            let close =
-                |own: i32, size: u32| (f64::from(own) * self.scale - f64::from(size)).abs() <= 2.0;
-            close(width, rect.width) && close(height, rect.height)
+    /// The desktop position of the application's (0, 0). `own` is what it reports as
+    /// its window's extents in its own coordinates.
+    ///
+    /// The size says what those extents cover: the visible `frame`, the buffer, or the
+    /// content below a title bar that the system draws. Some toolkits report the window
+    /// away from (0, 0), which is subtracted. `None` if the size fits nothing.
+    pub fn origin(&self, frame: Rect, own: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+        let (x, y, width, height) = own;
+        let width = f64::from(width) * self.scale;
+        let height = f64::from(height) * self.scale;
+        let fits = |rect: &Rect| {
+            (width - f64::from(rect.width)).abs() <= 2.0
+                && (height - f64::from(rect.height)).abs() <= 2.0
         };
-        [frame, self.buffer]
+        let base = [frame, self.buffer]
             .into_iter()
-            .find(|rect| fits(*rect))
-            .map(|rect| (rect.x, rect.y))
+            .find(fits)
+            .map(|rect| (f64::from(rect.x), f64::from(rect.y)))
+            .or_else(|| {
+                // A title bar on top, with an equal border on the other sides.
+                let dw = f64::from(frame.width) - width;
+                let dh = f64::from(frame.height) - height;
+                ((-2.0..=16.0).contains(&dw) && (2.0..=80.0).contains(&dh)).then(|| {
+                    let border = (dw / 2.0).max(0.0);
+                    (
+                        f64::from(frame.x) + border,
+                        f64::from(frame.y) + dh - border,
+                    )
+                })
+            })?;
+        // Float to integer casts saturate, so absurd extents cannot wrap around.
+        Some((
+            (base.0 - f64::from(x) * self.scale).round() as i32,
+            (base.1 - f64::from(y) * self.scale).round() as i32,
+        ))
     }
 
     /// Converts application coordinates to desktop coordinates, rounding once.
@@ -165,7 +187,7 @@ pub fn visible_and_enabled(role: Role, states: &StateSet) -> bool {
     clickable_role(role, states)
         && states.contains(State::Visible)
         && states.contains(State::Showing)
-        && states.contains(State::Enabled)
+        // Not `Enabled`: GTK 4 reports only `Sensitive`.
         && states.contains(State::Sensitive)
 }
 
@@ -323,10 +345,11 @@ mod tests {
             let without = StateSet::from_iter(states().iter().filter(|state| *state != hidden));
             assert!(!visible_and_enabled(Role::Button, &without));
         }
-        for disabled in [State::Enabled, State::Sensitive] {
-            let without = StateSet::from_iter(states().iter().filter(|state| *state != disabled));
-            assert!(!visible_and_enabled(Role::Button, &without));
-        }
+        let insensitive = states().iter().filter(|state| *state != State::Sensitive);
+        assert!(!visible_and_enabled(
+            Role::Button,
+            &StateSet::from_iter(insensitive)
+        ));
     }
 
     #[test]
@@ -450,8 +473,8 @@ mod tests {
 
     #[test]
     fn surfaces_with_and_without_the_shadow_give_the_same_place() {
-        let frame = SHADOWED.origin(FRAME, 800, 600).unwrap();
-        let buffer = SHADOWED.origin(FRAME, 852, 652).unwrap();
+        let frame = SHADOWED.origin(FRAME, (0, 0, 800, 600)).unwrap();
+        let buffer = SHADOWED.origin(FRAME, (0, 0, 852, 652)).unwrap();
         assert_eq!((frame, buffer), ((126, 123), (100, 100)));
         assert_eq!(
             SHADOWED.to_desktop(frame, button(24, 380)),
@@ -461,8 +484,80 @@ mod tests {
             SHADOWED.to_desktop(buffer, button(50, 403)),
             button(150, 503)
         );
-        assert_eq!(SHADOWED.origin(FRAME, 802, 598), Some((126, 123)));
-        assert_eq!(SHADOWED.origin(FRAME, 803, 600), None);
+        assert_eq!(SHADOWED.origin(FRAME, (0, 0, 802, 598)), Some((126, 123)));
+        assert_eq!(SHADOWED.origin(FRAME, (0, 0, 803, 600)), None);
+    }
+
+    /// Extents measured on GNOME Shell 50.1 at scale 1: frame, buffer, AT-SPI window
+    /// and the desktop position of the application's (0, 0).
+    #[test]
+    fn origins_of_measured_toolkits() {
+        type Extents = (i32, i32, u32, u32);
+        type Case = (
+            &'static str,
+            Extents,
+            Extents,
+            (i32, i32, i32, i32),
+            (i32, i32),
+        );
+        let cases: [Case; 5] = [
+            (
+                "GTK 4 Wayland",
+                (390, 266, 500, 300),
+                (376, 254, 528, 329),
+                (0, 0, 500, 300),
+                (390, 266),
+            ),
+            (
+                "GTK 3 Wayland",
+                (390, 243, 500, 347),
+                (364, 220, 552, 399),
+                (0, 0, 552, 399),
+                (364, 220),
+            ),
+            (
+                "GTK 4 Xwayland",
+                (390, 248, 500, 337),
+                (365, 223, 550, 387),
+                (0, 0, 500, 300),
+                (390, 285),
+            ),
+            (
+                "GTK 3 Xwayland",
+                (390, 248, 500, 337),
+                (365, 223, 550, 387),
+                (0, -37, 500, 337),
+                (390, 285),
+            ),
+            (
+                "Chrome Wayland",
+                (127, 39, 1026, 755),
+                (115, 29, 1050, 780),
+                (0, 0, 1050, 780),
+                (115, 29),
+            ),
+        ];
+        let rect = |(x, y, width, height): Extents| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        for (name, frame, buffer, own, expected) in cases {
+            let surface = Surface {
+                buffer: rect(buffer),
+                scale: 1.0,
+            };
+            assert_eq!(surface.origin(rect(frame), own), Some(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn gtk4_controls_need_no_enabled_state() {
+        let gtk4 = StateSet::new(State::Visible | State::Showing | State::Sensitive);
+        assert!(visible_and_enabled(Role::Button, &gtk4));
+        let insensitive = StateSet::new(State::Visible | State::Showing | State::Enabled);
+        assert!(!visible_and_enabled(Role::Button, &insensitive));
     }
 
     #[test]
@@ -471,7 +566,7 @@ mod tests {
             scale: 1.5,
             ..SHADOWED
         };
-        assert_eq!(surface.origin(FRAME, 533, 400), Some((126, 123)));
+        assert_eq!(surface.origin(FRAME, (0, 0, 533, 400)), Some((126, 123)));
         assert_eq!(
             surface.to_desktop((-10, 20), button(3, 5)),
             Rect {
