@@ -315,16 +315,26 @@ export class Input {
     }
 
     async _movePointer(call, x, y) {
-        // Sent again until it lands: a pointer barrier, such as the one at the hot
-        // corner, can clip one axis of a motion that starts there.
+        // A motion that starts on a top or left edge can be clipped by the hot corner's
+        // barrier, and a long one is then enough pressure to open the overview. Step
+        // off the edge first.
+        const [px, py] = global.get_pointer();
+        if (Main.layoutManager.monitors.some(m => (px === m.x && py >= m.y &&
+            py < m.y + m.height) || (py === m.y && px >= m.x && px < m.x + m.width)))
+            await this._motion(call, px + 1, py + 1);
+        await this._motion(call, x, y);
+        if (pressedState() & HELD)
+            throw new DiloError('InputBlocked', `held after the motion: ${pressedState() & HELD}`);
+    }
+
+    /** Sent again until it lands, because a barrier can clip one axis of a motion. */
+    async _motion(call, x, y) {
         await this._waitUntil(call, POINTER_TIMEOUT_MS, () => {
             if (pointerIsAt(x, y))
                 return true;
             this._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
             return false;
         }, 'PointBlocked', 'the pointer did not reach the point');
-        if (pressedState() & HELD)
-            throw new DiloError('InputBlocked', `held after the motion: ${pressedState() & HELD}`);
     }
 
     /**
