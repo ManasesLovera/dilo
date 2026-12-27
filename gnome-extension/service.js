@@ -271,7 +271,9 @@ export class Service {
         const call = new Call(method, invocation, (ended, error) => {
             this._calls.delete(ended);
             if (error && !QUIET_ERRORS.has(error.code))
-                this._logger.warn(`${method}: ${error.code}`);
+                // The reason for InputBlocked is Dilo's own text and numbers, never content.
+                this._logger.warn(error.code === 'InputBlocked'
+                    ? `${method}: ${error.code}: ${error.message}` : `${method}: ${error.code}`);
         });
         this._calls.add(call);
 

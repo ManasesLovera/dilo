@@ -80,6 +80,12 @@ function pressedState() {
     return global.get_pointer()[2];
 }
 
+/** What `isBlocked` saw, for the log. */
+function blockedState() {
+    return `locked ${isLocked()}, action mode ${Main.actionMode}, ` +
+        `key focus ${global.stage.get_key_focus() !== null}`;
+}
+
 function pointerIsAt(x, y) {
     const [px, py] = global.get_pointer();
     return px === x && py === y;
@@ -277,7 +283,8 @@ export class Input {
             await call.idle();
             check();
             await this._waitUntil(call, HELD_TIMEOUT_MS,
-                () => !(pressedState() & HELD), 'InputBlocked', 'keys or buttons are held');
+                () => !(pressedState() & HELD), 'InputBlocked',
+                'keys or buttons stayed held');
             check();
             await body(check);
         } finally {
@@ -291,7 +298,7 @@ export class Input {
         if (generation !== this._host.generation())
             throw new DiloError('Cancelled', 'a newer generation stopped the call');
         if (isBlocked())
-            throw new DiloError('InputBlocked', 'the screen is locked or Shell has the keyboard');
+            throw new DiloError('InputBlocked', `Shell has the input: ${blockedState()}`);
         if (activeId() !== window) {
             this._host.flushWindow();
             throw new DiloError('WindowMismatch', 'another window has focus');
@@ -317,7 +324,7 @@ export class Input {
             return false;
         }, 'PointBlocked', 'the pointer did not reach the point');
         if (pressedState() & HELD)
-            throw new DiloError('InputBlocked', 'keys or buttons are held');
+            throw new DiloError('InputBlocked', `held after the motion: ${pressedState() & HELD}`);
     }
 
     /**
