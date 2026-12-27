@@ -1,6 +1,6 @@
 {
   "uuid": "dilo-test-helper@manaseslovera.com",
   "name": "Dilo test helper",
-  "description": "Lets tests/gnome_app.rs look at and move a private Shell. Never install it in a real session.",
+  "description": "Lets tests/gnome_app.rs look at and change a private Shell. Never install it in a real session.",
   "shell-version": ["50"]
 }

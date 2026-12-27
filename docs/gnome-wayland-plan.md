@@ -176,7 +176,7 @@ Mutter 50.1 source (`meta-virtual-input-device-native.c`), the installed Shell 5
 All steps are implemented, with these differences and results:
 
 - The window offset rule of step 3 now has a passing run: clicks land in a GTK 3 Xwayland window with a system title bar, and the headless test fails without the rule.
-- The pointer defect of step 4 did not reproduce in `tests/gnome_app.rs`, which also passes without the change. The change is kept, but it is not proven by a test.
+- The pointer defect of step 4 did not reproduce, so `tests/gnome_app.rs` does not cover it. The change is kept, but it is not proven by a test.
 - A fifth defect appeared while writing the test: the first AT-SPI connection can fail or take seconds while the accessibility registry starts, and Dilo then offered only the grid until restarted. It now keeps connecting in the background.
 - Nothing was run in a real GNOME session, and the CI job has not been confirmed by this document.
 - The `/tmp` paths named in this plan were temporary working copies.

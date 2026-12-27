@@ -403,9 +403,6 @@ fn run_private(root: &Path) {
         session.ok("enter");
         app.wait_line("ENTER");
         let count = session.labels();
-        // Click from the hot corner, where a motion was once seen to be clipped.
-        assert!(helper("Warp", &["0", "0"]).status.success());
-        thread::sleep(Duration::from_millis(200));
         // The button is the last in reading order.
         session.ok(&format!("clic {count}"));
         app.wait_line("CLICKED");
