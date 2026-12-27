@@ -22,9 +22,13 @@ export default class Helper {
         this._object = Gio.DBusExportedObject.wrapJSObject(INTERFACE, this);
         this._object.export(Gio.DBus.session, '/com/manaseslovera/DiloTest/Helper');
         this._name = Gio.DBus.session.own_name(NAME, Gio.BusNameOwnerFlags.NONE, null, null);
+        // Says in the Shell's log what opened the overview, which takes the input.
+        this._showingId = Main.overview.connect('showing', () => console.warn(
+            `overview showing, pointer ${global.get_pointer()}: ${new Error().stack}`));
     }
 
     disable() {
+        Main.overview.disconnect(this._showingId);
         Gio.DBus.session.unown_name(this._name);
         this._object.unexport();
     }
