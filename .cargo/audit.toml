@@ -1,0 +1,6 @@
+[advisories]
+# RUSTSEC-2026-0724: a D-Bus message with an unknown header field stops zbus reading.
+# atspi 0.30 needs zbus 5, which has no patched release. It takes a bus that passes such
+# fields on (dbus-broker, or dbus-daemon before 1.13); Ubuntu's dbus-daemon 1.16 does not,
+# according to the advisory. Remove this once atspi uses zbus 6.9 or later.
+ignore = ["RUSTSEC-2026-0724"]
