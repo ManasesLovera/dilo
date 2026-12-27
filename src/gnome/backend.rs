@@ -45,6 +45,8 @@ use crate::{
     widget::WidgetStatus,
 };
 
+/// GNOME uses Super+Space for the next input source, so the default differs from X11.
+const HOTKEY: &str = "<Super><Alt>space";
 const BUS_NAME: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 const OWNER_RULE: &str = "type='signal',sender='org.freedesktop.DBus',\
@@ -391,6 +393,7 @@ impl Gnome {
         let options: HashMap<&str, Value<'_>> = HashMap::from([
             ("client-version", Value::from(env!("CARGO_PKG_VERSION"))),
             ("generation", Value::from(self.generation.current())),
+            ("hotkey", Value::from(HOTKEY)),
             ("logo", Value::from(self.config.floating_logo)),
             ("logo-scale", Value::from(self.config.floating_logo_scale)),
             (

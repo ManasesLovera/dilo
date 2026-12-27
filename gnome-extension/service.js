@@ -33,7 +33,7 @@ const QUIET_ERRORS = new Set(['Stale', 'Cancelled', 'WindowMismatch']);
 const OPTIONS = {
     'client-version': {type: 's', fallback: '', isValid: () => true},
     'generation': {type: 't', fallback: 0, isValid: Number.isSafeInteger},
-    'hotkey': {type: 's', fallback: '<Super>space', isValid: isAccelerator},
+    'hotkey': {type: 's', fallback: '<Super><Alt>space', isValid: isAccelerator},
     'logo': {type: 'b', fallback: true, isValid: () => true},
     'logo-scale': {type: 'u', fallback: 2, isValid: scale => scale >= 1 && scale <= 8},
     'language': {type: 's', fallback: 'es', isValid: language => ['es', 'en'].includes(language)},

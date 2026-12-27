@@ -6,7 +6,7 @@
       <summary>Hotkey that starts listening</summary>
       <description>
         An accelerator such as '&lt;Super&gt;space' or '&lt;Control&gt;&lt;Alt&gt;space'. Empty uses the
-        one Dilo asks for, Super+Space by default. 'disabled' turns the hotkey off.
+        one Dilo asks for, Super+Alt+Space by default. 'disabled' turns the hotkey off.
       </description>
     </key>
   </schema>

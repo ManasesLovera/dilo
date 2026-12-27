@@ -12,8 +12,9 @@
 //! waits for microphone capture and for the status area (StatusNotifierWatcher and
 //! host) when they are not ready yet. `dilo remove-autostart` deletes the entry.
 //!
-//! `dilo install-gnome-extension` copies the GNOME Shell extension from the Dilo
-//! sources. It never enables it or changes a setting.
+//! `dilo install-gnome-extension` writes the GNOME Shell extension, which is embedded
+//! in the binary, or copies the one given with `--from`. It never enables it or
+//! changes a setting.
 
 use std::{
     env, fs,
@@ -33,8 +34,33 @@ pub const LIBVOSK_FILE: &str = "libvosk.so";
 /// Filename of the XDG autostart entry.
 pub const AUTOSTART_FILE: &str = "dilo.desktop";
 
-/// The extension's directory in the Dilo sources.
-const EXTENSION_SOURCE: &str = "gnome-extension";
+macro_rules! extension_file {
+    ($name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!("../gnome-extension/", $name)).as_slice(),
+        )
+    };
+}
+
+/// The files of `gnome-extension/`, so that an installed Dilo needs no sources.
+const EXTENSION_FILES: &[(&str, &[u8])] = &[
+    extension_file!("README.md"),
+    extension_file!("auth.js"),
+    extension_file!("call.js"),
+    extension_file!("extension.js"),
+    extension_file!("hotkey.js"),
+    extension_file!("input.js"),
+    extension_file!("keymaps.js"),
+    extension_file!("logo.svg"),
+    extension_file!("metadata.json"),
+    extension_file!("overlay.js"),
+    extension_file!("protocol.js"),
+    extension_file!("schemas/org.gnome.shell.extensions.dilo.gschema.xml"),
+    extension_file!("service.js"),
+    extension_file!("stylesheet.css"),
+    extension_file!("windows.js"),
+];
 
 /// Exit status for wrong usage.
 const BAD_INPUT: u8 = 2;
@@ -211,20 +237,6 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     result
 }
 
-/// Finds the extension's files: in the sources this binary was built from, or in a
-/// directory above `exe` (a build in `target/` that was moved with its sources).
-///
-/// The files are not embedded in the binary, so an installed Dilo whose sources are
-/// gone needs `--from`. Embedding them would remove that limit; it has to wait until
-/// `gnome-extension/` is on the same branch as this code.
-fn find_extension_source(built_from: &Path, exe: &Path) -> Option<PathBuf> {
-    std::iter::once(built_from)
-        .chain(exe.ancestors().skip(1))
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(EXTENSION_SOURCE))
-        .find(|dir| check_extension_source(dir).is_ok())
-}
-
 /// Checks that `source` holds the Dilo extension and not something else.
 fn check_extension_source(source: &Path) -> io::Result<()> {
     let metadata = source.join("metadata.json");
@@ -248,7 +260,6 @@ fn check_extension_source(source: &Path) -> io::Result<()> {
 /// once the new one is complete. Returns the installed directory.
 pub fn install_extension(dir: &Path, source: &Path) -> io::Result<PathBuf> {
     check_extension_source(source)?;
-    fs::create_dir_all(dir)?;
     let target = dir.join(EXTENSION_UUID);
     if let (Ok(from), Ok(to)) = (source.canonicalize(), target.canonicalize())
         && from == to
@@ -258,8 +269,31 @@ pub fn install_extension(dir: &Path, source: &Path) -> io::Result<PathBuf> {
             "the source is the installed extension itself",
         ));
     }
+    place_extension(dir, |new| copy_extension(source, new))
+}
+
+/// Like [`install_extension`], with the files that are embedded in this binary.
+pub fn install_embedded_extension(dir: &Path) -> io::Result<PathBuf> {
+    place_extension(dir, write_embedded)
+}
+
+fn write_embedded(destination: &Path) -> io::Result<()> {
+    for (name, bytes) in EXTENSION_FILES {
+        let to = destination.join(name);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_atomic(&to, bytes, 0o644)?;
+    }
+    Ok(())
+}
+
+/// Lets `fill` write a new copy beside the old one, then swaps them.
+fn place_extension(dir: &Path, fill: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let target = dir.join(EXTENSION_UUID);
     let new = temp_path(&target);
-    let result = copy_extension(source, &new)
+    let result = fill(&new)
         .and_then(|()| compile_schemas(&new.join("schemas")))
         .and_then(|()| replace_dir(&new, &target));
     if result.is_err() {
@@ -437,16 +471,11 @@ pub fn install_gnome_extension_command(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let source = source.or_else(|| {
-        let exe = env::current_exe().unwrap_or_default();
-        find_extension_source(Path::new(env!("CARGO_MANIFEST_DIR")), &exe)
-    });
-    let Some(source) = source else {
-        eprintln!("dilo: cannot find the extension's files");
-        eprintln!("dilo: pass {EXTENSION_SOURCE}/ of the Dilo sources with --from <directory>");
-        return ExitCode::FAILURE;
+    let installed = match source {
+        Some(source) => install_extension(&dir, &source),
+        None => install_embedded_extension(&dir),
     };
-    match install_extension(&dir, &source) {
+    match installed {
         Ok(path) => {
             println!("{}", path.display());
             println!("Next steps:");
@@ -611,7 +640,7 @@ mod tests {
 
     /// An extension without a schema, so that no other program runs.
     fn fake_extension(root: &Path) -> PathBuf {
-        let source = root.join(EXTENSION_SOURCE);
+        let source = root.join("gnome-extension");
         fs::create_dir_all(source.join("ui")).unwrap();
         let metadata = format!(r#"{{"uuid": "{EXTENSION_UUID}"}}"#);
         fs::write(source.join("metadata.json"), metadata).unwrap();
@@ -659,14 +688,27 @@ mod tests {
     }
 
     #[test]
-    fn extension_source_is_found_from_the_sources_or_the_binary() {
-        let temp = Temp::new("extension-source");
-        let source = fake_extension(&temp.0);
-        let gone = temp.0.join("gone");
-        let exe = temp.0.join("target/release/dilo");
-        let found = find_extension_source(&temp.0, Path::new(""));
-        assert_eq!(found, Some(source.clone()));
-        assert_eq!(find_extension_source(&gone, &exe), Some(source));
-        assert_eq!(find_extension_source(&gone, Path::new("dilo")), None);
+    fn every_extension_file_is_embedded() {
+        fn walk(dir: &Path, root: &Path, names: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, root, names);
+                } else if path.file_name().unwrap() != "gschemas.compiled" {
+                    let name = path.strip_prefix(root).unwrap();
+                    names.push(name.to_str().unwrap().to_owned());
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("gnome-extension");
+        let mut sources = Vec::new();
+        walk(&root, &root, &mut sources);
+        sources.sort();
+        let embedded: Vec<&str> = EXTENSION_FILES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(sources, embedded);
+
+        let temp = Temp::new("embedded");
+        write_embedded(&temp.0).unwrap();
+        check_extension_source(&temp.0).unwrap();
     }
 }

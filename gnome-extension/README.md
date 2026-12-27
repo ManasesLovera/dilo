@@ -45,12 +45,12 @@ To update, repeat the installation and log out and back in.
 
 ## Hotkey
 
-The default is Super+Space, which GNOME already uses to switch the input source. The
-extension does not change your settings. While Dilo is connected it takes that shortcut
-over, and gives it back when Dilo stops or the extension is disabled. During that time
-you can switch input sources from the top bar.
+The default is Super+Alt+Space. If you set Super+Space, which GNOME already uses to
+switch the input source, the extension takes that shortcut over while Dilo is connected,
+without changing your settings, and gives it back when Dilo stops or the extension is
+disabled.
 
-If you switch input sources often, choose another hotkey for Dilo:
+To choose another hotkey:
 
 ```bash
 SCHEMAS=~/.local/share/gnome-shell/extensions/dilo@manaseslovera.com/schemas
@@ -59,7 +59,7 @@ gsettings --schemadir "$SCHEMAS" set org.gnome.shell.extensions.dilo hotkey '<Co
 
 | Value | Meaning |
 | --- | --- |
-| `''` | The one Dilo asks for, Super+Space (default) |
+| `''` | The one Dilo asks for, Super+Alt+Space (default) |
 | `'disabled'` | No hotkey; use the wake word, the logo or `dilo box` |
 | An accelerator, such as `'<Control><Alt>space'` | That hotkey |
 
@@ -78,8 +78,10 @@ Text goes to applications in one of two ways:
 - Applications with Wayland text input, such as GTK and most current toolkits, accept any
   text.
 - In others, including X11 applications, Dilo presses keys. Only characters on the
-  current keyboard layout work there. Letters behind a dead key, such as `á` on the
-  Spanish layout, do not. If one character is missing, nothing is typed.
+  current keyboard layout work there; letters behind a dead key, such as `á` on the
+  Spanish layout, do not. If one character is missing in an X11 application, the whole
+  text is pasted with Ctrl+V through the clipboard, which is then restored. Terminals and
+  other Wayland applications without text input get nothing.
 
 ## Logs
 
@@ -102,7 +104,7 @@ gnome-extensions disable dilo@manaseslovera.com
 gnome-extensions uninstall dilo@manaseslovera.com
 ```
 
-Disabling removes everything it draws and gives Super+Space back at once.
+Disabling removes everything it draws and gives back any shortcut it took over at once.
 
 ## Recovery
 

@@ -70,6 +70,14 @@ export class Call {
         });
     }
 
+    /** Waits for `promise`. */
+    until(promise) {
+        return this._wait(done => {
+            promise.then(done);
+            return () => {};
+        });
+    }
+
     /** Returns to the main loop for at least `ms` milliseconds. */
     sleep(ms) {
         return this._wait(done => {

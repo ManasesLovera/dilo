@@ -7,6 +7,7 @@ import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {getInputSourceManager} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
@@ -24,6 +25,20 @@ const TEXT_FOCUS_TIMEOUT_MS = 150;
 const FRAME_TIMEOUT_MS = 1000;
 const PASSTHROUGH_MS = 150;
 const WATCH_INTERVAL_MS = 30;
+// Time for Xwayland to learn of the new clipboard, and for the application to read it.
+const PASTE_DELAY_MS = 50;
+const PASTE_HOLD_MS = 500;
+
+// Ctrl+V does not paste in terminals. The list of `is_terminal_class` in src/core.rs.
+const TERMINALS = new Set([
+    'ptyxis', 'org.gnome.ptyxis', 'gnome-terminal', 'org.gnome.terminal',
+    'gnome-terminal-server', 'org.gnome.console', 'xfce4-terminal', 'xterm', 'uxterm',
+    'alacritty', 'kitty', 'foot', 'footclient', 'org.wezfurlong.wezterm', 'tilix',
+    'com.gexperts.tilix', 'konsole', 'org.kde.konsole',
+]);
+
+// What `_textFocus` returns when only the clipboard can carry the text.
+const PASTE = Symbol('paste');
 
 const FORBIDDEN_TEXT = /[\p{Cc}\u2028\u2029]/u;
 
@@ -74,6 +89,15 @@ function currentLayout() {
     return getInputSourceManager().currentSource?.xkbId ?? '';
 }
 
+function readClipboard() {
+    return new Promise(resolve => St.Clipboard.get_default().get_text(
+        St.ClipboardType.CLIPBOARD, (_clipboard, text) => resolve(text)));
+}
+
+function writeClipboard(text) {
+    St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+}
+
 function requirePoint(x, y, window) {
     if (!pointBelongsTo(x, y, window))
         throw new DiloError('PointBlocked', 'something else is at that point');
@@ -93,6 +117,7 @@ export class Input {
         this._passthrough = false;
         this._passthroughId = 0;
         this._watchId = 0;
+        this._restored = Promise.resolve();
 
         const seat = global.stage.context.get_backend().get_default_seat();
         this._seat = seat;
@@ -198,6 +223,10 @@ export class Input {
 
         await this._run(call, generation, window, async check => {
             const focus = await this._textFocus(call, chars);
+            if (focus === PASTE) {
+                await this._paste(call, text, check);
+                return;
+            }
             for (let start = 0; start < chars.length; start += BATCH) {
                 const batch = chars.slice(start, start + BATCH);
                 if (focus)
@@ -279,16 +308,22 @@ export class Input {
     }
 
     async _movePointer(call, x, y) {
-        this._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
-        await this._waitUntil(call, POINTER_TIMEOUT_MS,
-            () => pointerIsAt(x, y), 'PointBlocked', 'the pointer did not reach the point');
+        // Sent again until it lands: a pointer barrier, such as the one at the hot
+        // corner, can clip one axis of a motion that starts there.
+        await this._waitUntil(call, POINTER_TIMEOUT_MS, () => {
+            if (pointerIsAt(x, y))
+                return true;
+            this._pointer.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
+            return false;
+        }, 'PointBlocked', 'the pointer did not reach the point');
         if (pressedState() & HELD)
             throw new DiloError('InputBlocked', 'keys or buttons are held');
     }
 
     /**
-     * Chooses the one path for a text: the input method's focus to commit to, or null
-     * for virtual keys. Fails if the text cannot be typed completely.
+     * Chooses the one path for a text: the input method's focus to commit to, null for
+     * virtual keys, or PASTE for an X11 application and a layout that lacks a
+     * character. Fails if the text cannot be typed completely.
      */
     async _textFocus(call, chars) {
         if (Main.inputMethod.currentFocus)
@@ -308,7 +343,35 @@ export class Input {
                 'UnsupportedText', 'the application or layout cannot take this text');
             return Main.inputMethod.currentFocus;
         }
+        if (window?.get_client_type() === Meta.WindowClientType.X11 &&
+            !chars.every(char => canType(layout, char)) && canType(layout, 'v') &&
+            !TERMINALS.has(window.get_wm_class()?.toLowerCase()))
+            return PASTE;
         throw new DiloError('UnsupportedText', 'the keyboard layout cannot type this text');
+    }
+
+    /**
+     * Pastes `text` with Ctrl+V and puts the previous clipboard text back, also when
+     * the call is stopped. Other clipboard content is lost. Never log either text.
+     */
+    async _paste(call, text, check) {
+        // A stopped paste may still be restoring; read only after that.
+        await call.until(this._restored);
+        const saved = await call.until(readClipboard());
+        check();
+        writeClipboard(text);
+        try {
+            await call.sleep(PASTE_DELAY_MS);
+            check();
+            this._tap([Clutter.KEY_Control_L, Clutter.KEY_v]);
+            await call.sleep(PASTE_HOLD_MS);
+        } finally {
+            // Not if someone else has copied something in the meantime.
+            this._restored = readClipboard().then(current => {
+                if (current === text)
+                    writeClipboard(saved ?? '');
+            });
+        }
     }
 
     _commit(batch, focus, check) {

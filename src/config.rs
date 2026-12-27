@@ -8,7 +8,7 @@
 //! end_silence_ms = 160          # silence that ends a command
 //! primary_language = "es"       # or "en"; wins if nothing else decides
 //! microphone = "Headset"      # default: follow the system input
-//! wake_word = true            # false: only Super+Space activates voice commands
+//! wake_word = true            # false: only the hotkey activates voice commands
 //! floating_logo = true        # small logo at top center of the primary monitor
 //! floating_logo_scale = 2     # whole number 1 to 8; 2 draws the logo at 64x64
 //!
