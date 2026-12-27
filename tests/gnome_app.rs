@@ -420,11 +420,10 @@ fn run_private(root: &Path) {
     println!("case click with the pointer in a corner");
     let app = session.start_app("4.0", "wayland", "corners");
     let clicks = || app.read().lines().filter(|line| *line == "CLICKED").count();
-    // The corners on the top and left edges of the 1280x800 monitor.
-    for (done, (x, y)) in [("0", "0"), ("1279", "0"), ("0", "799")]
-        .into_iter()
-        .enumerate()
-    {
+    // Corners of the 1280x800 monitor from which one step down and right leaves it. Not
+    // 0,0: warping into the hot corner can itself open the overview. The pointer starts
+    // there on the CI runner, so the first click above covers it.
+    for (done, (x, y)) in [("1279", "0"), ("0", "799")].into_iter().enumerate() {
         let count = session.labels();
         assert!(helper("Warp", &[x, y]).status.success());
         // The warp takes effect a moment later.
