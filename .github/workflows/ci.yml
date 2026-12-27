@@ -234,3 +234,40 @@ jobs:
             echo "$dir"
             glib-compile-schemas --strict --dry-run "$dir"
           done
+
+  gnome-session:
+    name: GNOME session
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libasound2-dev libcairo2-dev \
+            gnome-shell mutter-common xwayland dbus at-spi2-core \
+            libgtk-3-0t64 libgtk-4-1 gir1.2-gtk-3.0 gir1.2-gtk-4.0 python3-gi \
+            gsettings-desktop-schemas libglib2.0-bin libgl1-mesa-dri fonts-dejavu-core
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
+      - name: Cache libvosk
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/dilo-ci
+          key: dilo-vosk-lib-${{ hashFiles('.github/scripts/fetch-archives.sh') }}
+      - name: Fetch libvosk
+        run: bash .github/scripts/fetch-archives.sh vosk-lib
+      # A missing tool fails the test here instead of skipping it.
+      - name: Test on a headless GNOME Shell
+        env:
+          DILO_REQUIRE_GNOME: "1"
+        run: cargo test --locked --test gnome_app -- --nocapture
+      - name: Show the session logs
+        if: failure()
+        run: tail -n 100 /tmp/dilo-gnome-*/{dilo,shell}.log /tmp/dilo-gnome-*/*.out || true
