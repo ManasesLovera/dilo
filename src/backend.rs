@@ -28,7 +28,7 @@ use crate::{
     command::Tab,
     config::{Chord, Config},
     core::{Generation, is_terminal_class},
-    herdr,
+    gnome, herdr,
     messages::{
         ActiveWindowInfo, DesktopEvent, DesktopRequest, Event as CoreEvent, Incoming, Notice,
     },
@@ -90,6 +90,8 @@ impl Session {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     X11,
+    /// GNOME Shell on Wayland, through the Dilo extension.
+    Gnome,
 }
 
 impl Backend {
@@ -97,14 +99,13 @@ impl Backend {
     pub fn for_session(session: &Session) -> Result<Self, String> {
         match session {
             Session::X11 => Ok(Self::X11),
-            Session::GnomeWayland => Err(
-                "GNOME on Wayland is not supported yet; log in to an Xfce (X11) session".to_owned(),
+            Session::GnomeWayland => Ok(Self::Gnome),
+            Session::OtherWayland(desktop) if desktop.is_empty() => Err(
+                "this Wayland desktop is not supported; use GNOME or an Xfce (X11) session"
+                    .to_owned(),
             ),
-            Session::OtherWayland(desktop) if desktop.is_empty() => {
-                Err("this Wayland desktop is not supported; use an Xfce (X11) session".to_owned())
-            }
             Session::OtherWayland(desktop) => Err(format!(
-                "the Wayland desktop {desktop:?} is not supported; use an Xfce (X11) session"
+                "the Wayland desktop {desktop:?} is not supported; use GNOME or an Xfce (X11) session"
             )),
         }
     }
@@ -113,12 +114,14 @@ impl Backend {
     pub fn name(self) -> &'static str {
         match self {
             Self::X11 => "X11",
+            Self::Gnome => "GNOME",
         }
     }
 
     pub fn thread_name(self) -> &'static str {
         match self {
             Self::X11 => "dilo-x11",
+            Self::Gnome => "dilo-gnome",
         }
     }
 
@@ -126,6 +129,7 @@ impl Backend {
     pub fn run(self, link: Link) {
         match self {
             Self::X11 => x11::backend::run(link),
+            Self::Gnome => gnome::backend::run(link),
         }
     }
 }
@@ -162,8 +166,8 @@ impl Events {
 
 /// How to carry out a tab command in the active window.
 pub(crate) enum TabKeys {
-    /// Press these keys together, modifiers first.
-    Chord(Vec<String>),
+    /// Press these keys together.
+    Chord(Chord),
     /// The active terminal runs herdr; the tab action belongs to herdr.
     UseHerdr,
     /// The terminal may run herdr, so do nothing and show this notice.
@@ -179,11 +183,11 @@ pub(crate) fn tab_keys(config: &Config, active: &ActiveWindowInfo, tab: Tab) -> 
         }
     }
     let keys = config.keys_for(&active.class);
-    TabKeys::Chord(chord_names(match tab {
-        Tab::Next => &keys.next_tab,
-        Tab::Previous => &keys.previous_tab,
-        Tab::Close => &keys.close_tab,
-    }))
+    TabKeys::Chord(match tab {
+        Tab::Next => keys.next_tab.clone(),
+        Tab::Previous => keys.previous_tab.clone(),
+        Tab::Close => keys.close_tab.clone(),
+    })
 }
 
 /// X keysym names of a chord, modifiers first.
@@ -257,9 +261,11 @@ mod tests {
     }
 
     #[test]
-    fn wayland_sessions_give_clear_errors() {
-        let gnome = Backend::for_session(&Session::GnomeWayland).unwrap_err();
-        assert!(gnome.contains("GNOME on Wayland is not supported yet"));
+    fn gnome_has_a_backend_and_other_wayland_desktops_give_clear_errors() {
+        assert_eq!(
+            Backend::for_session(&Session::GnomeWayland),
+            Ok(Backend::Gnome)
+        );
         let kde = Backend::for_session(&Session::OtherWayland("KDE".into())).unwrap_err();
         assert!(kde.contains("\"KDE\" is not supported"));
         let unknown = Backend::for_session(&Session::OtherWayland(String::new())).unwrap_err();

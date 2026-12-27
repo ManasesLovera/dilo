@@ -24,10 +24,9 @@ measured results and the exact UNVERIFIED list are in section 10 of
 
 ## Requirements and setup
 
-These steps target Ubuntu 26.04 with Xfce on X11. GNOME and Wayland are not supported
-yet: `dilo run` reads `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` and stops with a clear
-message there. The planned GNOME support is described in
-[docs/gnome-dbus.md](docs/gnome-dbus.md). To use a nested X server from a Wayland
+These steps target Ubuntu 26.04 with Xfce on X11 or GNOME 50 on Wayland. On GNOME, skip
+the Xfce packages and login and follow "Setup: GNOME on Wayland" below. On other Wayland
+desktops `dilo run` stops with a clear message. To use a nested X server from a Wayland
 session, set `XDG_SESSION_TYPE=x11`.
 
 ### Setup: packages
@@ -77,6 +76,48 @@ installed. Dilo's X11 overlay, global hotkey and XTEST input need an X11 session
 
 The real Xfce login, both monitors, sound and the status icon area are UNVERIFIED on
 this laptop; see the first live test checklist below.
+
+### Setup: GNOME on Wayland
+
+On GNOME 50, Dilo works through a GNOME Shell extension; the two talk over the session
+D-Bus as described in [docs/gnome-dbus.md](docs/gnome-dbus.md). `dilo run` chooses this
+mode from `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` and then needs no X server. It is
+tested on a headless GNOME Shell 50; use in a real session with a screen is UNVERIFIED.
+
+The hotkey is `Super+Alt+Space` on GNOME, because GNOME uses `Super+Space` itself. Where
+this file says `Super+Space`, press that instead. In an Xwayland application, text with a
+character that the keyboard layout lacks is pasted with Ctrl+V: a clipboard manager may
+record it, and clipboard content that is not text is lost. Terminals refuse such text.
+
+The extension accepts only the program that `dilo install` puts in `~/.local/bin/dilo`,
+so run that first. Then copy the extension:
+
+```bash
+~/.local/bin/dilo install-gnome-extension
+```
+
+It writes to `~/.local/share/gnome-shell/extensions/dilo@manaseslovera.com/` and compiles
+the settings schema with `glib-compile-schemas` (package `libglib2.0-bin`). The files are
+embedded in the binary; `--from <directory>` installs another copy instead and
+`--dir <directory>` names another extensions directory. It does not enable the extension
+or change a setting.
+
+User extensions must be allowed. If `gsettings get org.gnome.shell
+disable-user-extensions` prints `true`, allow them:
+
+```bash
+gsettings set org.gnome.shell disable-user-extensions false
+```
+
+Save your work, log out and back in, and then run:
+
+```bash
+gnome-extensions enable dilo@manaseslovera.com
+~/.local/bin/dilo run
+```
+
+If the extension stops, for example while the screen is locked, Dilo cancels what it was
+doing, says so in the terminal and connects again when the extension is back.
 
 ### Setup: accessibility
 
@@ -151,17 +192,18 @@ shows `Dictation needs OPENROUTER_API_KEY; local commands still work`. The defau
 daily cap is $0.05; the key is never printed, logged or stored by Dilo. To use a
 different environment file, start Dilo from a shell that has the key.
 
-### Setup: autostart in Xfce (optional)
+### Setup: autostart (optional)
 
-After installing and checking the first live test, you can start Dilo when Xfce logs
-in. Dilo does not enable this itself:
+After installing and checking the first live test, you can start Dilo when Xfce or
+GNOME logs in. Dilo does not enable this itself. On GNOME, use the installed
+`~/.local/bin/dilo` for this, because the entry starts the program that wrote it:
 
 ```bash
-dilo install-autostart   # writes ~/.config/autostart/dilo.desktop, OnlyShowIn=XFCE;
+dilo install-autostart   # writes ~/.config/autostart/dilo.desktop
 dilo remove-autostart    # removes that entry; running it again is harmless
 ```
 
-The entry has `OnlyShowIn=XFCE;`, so GNOME and other desktops do not start it. When
+The entry has `OnlyShowIn=XFCE;GNOME;`, so other desktops do not start it. When
 Dilo starts, it waits for microphone capture and for the status area
 (StatusNotifierWatcher and its host) if they are not ready yet, instead of failing.
 `dilo install-autostart --dir <directory>` and `dilo remove-autostart --dir
@@ -202,7 +244,7 @@ Dilo stays in Listening for `listening_timeout_secs` of silence (10 s by default
 `para` or `stop` cancels at once. A number that could continue to a longer visible
 label waits 300 ms before clicking; if no longer label is visible it does not wait.
 
-`Super+Space` starts listening without the wake word; pressed again it cancels. Set
+`Super+Space` (GNOME: `Super+Alt+Space`) starts listening without the wake word; pressed again it cancels. Set
 `wake_word = false` to use only `Super+Space`; while idle, Vosk is not fed audio during
 silence. The typed-command box opens with `dilo box`; scripted commands use
 `dilo cmd "<command>"` (for example `dilo cmd "etiquetas"`). `dilo cmd` talks to the
@@ -393,10 +435,13 @@ UNVERIFIED. The approval for up to $0.05 of live testing remains unspent.
 
 ## Known limits
 
-- Xfce on X11 only; GNOME/Wayland is unsupported. The real Xfce session, dual
-  monitors, audio routing and status icon area are UNVERIFIED. Real Xfce rendering of
-  the floating logo and its repositioning on two physical monitors are UNVERIFIED; it
-  was tested on a private Xvfb with xfwm4 and no compositor.
+- Xfce on X11 and GNOME 50 on Wayland only. GNOME is tested only on a headless Shell. On
+  GNOME, apps in a sandbox (Flatpak) can hide their process ID and then use the grid.
+  Scrolling a Wayland app can leave labels in the old place until they expire.
+- The real Xfce session, dual monitors, audio routing and status icon area are
+  UNVERIFIED. Real Xfce rendering of the floating logo and its repositioning on two
+  physical monitors are UNVERIFIED; it was tested on a private Xvfb with xfwm4 and no
+  compositor.
 - Synthetic speech measures speed, not accuracy with your voice. Wake-word
   near-homophones can trigger falsely; real voice accuracy is UNVERIFIED.
 - A single command mixing Spanish and English is not reliably supported.
@@ -465,3 +510,13 @@ Tests that need X11, D-Bus, audio models or Chrome skip with a clear message whe
 those are missing. They use private Xvfb displays, temporary directories and
 synthetic speech; see PLAN.md section 6 and section 10 for how latency, memory and
 idle CPU were measured.
+
+`cargo test --test gnome_app` runs Dilo and the extension on a private headless GNOME
+Shell 50 with its own home and D-Bus session. It needs GNOME Shell, Xwayland and GTK 3
+and 4 for Python; `DILO_REQUIRE_GNOME=1` makes a missing one an error.
+
+### Continuous integration
+
+[GitHub Actions](.github/workflows/ci.yml) runs these checks and a release build on
+Ubuntu 26.04 for every pull request and every push to `main`. The run summary of the
+Test job lists skipped and ignored tests; the GNOME session job runs `gnome_app`. The live OpenRouter test never runs there.

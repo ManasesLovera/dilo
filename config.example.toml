@@ -22,7 +22,7 @@ primary_language = "es"
 # microphone = "Built-in Audio Analog Stereo"
 
 # Accept "dilo" and "hey dilo" as the first words after silence.
-# false: only Super+Space starts listening.
+# false: only the hotkey starts listening (Super+Space, or Super+Alt+Space on GNOME).
 wake_word = true
 
 # Show the small floating Dilo logo at the top center of the primary monitor.
@@ -40,7 +40,8 @@ floating_logo_scale = 2
 # sideboard = "/opt/sideboard/sideboard"
 # agentes = ["ptyxis", "--", "herdr"]
 
-# Per-application keys, by lowercase window class, or "default" for all apps.
+# Per-application keys, by lowercase window class, or "default" for all apps. On GNOME
+# the class is the Wayland app ID, for example "org.gnome.ptyxis".
 # A terminal class without an entry starts with Ctrl+W delete-word and
 # Ctrl+Shift+W close-tab.
 [keys."ptyxis"]

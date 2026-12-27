@@ -959,6 +959,24 @@ fn stt_thread(
     }
 }
 
+/// Connects to the accessibility bus. Right after login its registry can still be
+/// starting, so that a try fails or takes seconds.
+async fn connect_scanner(scanner: Arc<tokio::sync::OnceCell<tokio::sync::Mutex<AtspiScanner>>>) {
+    let mut problem = String::new();
+    for _ in 0..10 {
+        match AtspiScanner::connect().await {
+            Ok(connected) => {
+                // Only this task sets the cell.
+                let _ = scanner.set(tokio::sync::Mutex::new(connected));
+                return;
+            }
+            Err(error) => problem = error.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    eprintln!("dilo: accessibility is unavailable, so labels show only the grid: {problem}");
+}
+
 /// The message for a microphone status, with any failure reason.
 fn waiting_for_microphone(status: &AudioStatus) -> Option<String> {
     match status {
@@ -1056,15 +1074,10 @@ fn io_thread(
                 return;
             }
         };
-        let scanner = match tokio::time::timeout(
-            Duration::from_millis(1200),
-            AtspiScanner::connect(),
-        )
-        .await
-        {
-            Ok(Ok(scanner)) => Some(Arc::new(tokio::sync::Mutex::new(scanner))),
-            _ => None,
-        };
+        // Startup waits a moment for accessibility; connecting goes on if it needs longer.
+        let scanner = Arc::new(tokio::sync::OnceCell::new());
+        let connecting = tokio::spawn(connect_scanner(Arc::clone(&scanner)));
+        let _ = tokio::time::timeout(Duration::from_millis(1200), connecting).await;
         let _ = ready.send(Ok(()));
 
         let (client_tx, mut client_rx) = tokio_mpsc::unbounded_channel::<ClientRequest>();
@@ -1122,12 +1135,13 @@ fn io_thread(
                                 let scanner = scanner.clone();
                                 let incoming = incoming.clone();
                                 let handle = tokio::spawn(async move {
-                                    let labels = match (scanner, window) {
+                                    let labels = match (scanner.get(), window) {
                                         (Some(scanner), Some(window)) => {
                                             let active = crate::labels::atspi::ActiveWindow {
                                                 pid: window.pid,
                                                 class: window.class,
                                                 geometry: window.geometry,
+                                                surface: window.surface,
                                             };
                                             let mut guard = scanner.lock().await;
                                             guard.scan(active).await.labels

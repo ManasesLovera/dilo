@@ -14,7 +14,7 @@ Checked on 2026-12-25.
 | Brief says | Reality | Effect on the plan |
 | --- | --- | --- |
 | Ubuntu 24.04 LTS | Ubuntu 26.04.1 LTS, kernel 7.0 | Package commands target 26.04 |
-| "Ubuntu on Xorg" session | GNOME 50 on Wayland; Xorg is not installed and GNOME no longer has an X11 session | **Decided: Xfce on X11**, installed next to GNOME. Dilo will not work in the GNOME session |
+| "Ubuntu on Xorg" session | GNOME 50 on Wayland; Xorg is not installed and GNOME no longer has an X11 session | **Decided: Xfce on X11**, installed next to GNOME. Dilo will not work in the GNOME session. Replaced on 2026-12-27: GNOME support was added, see docs/gnome-wayland-plan.md |
 | Backup: `fish-audio/transcribe-2-pro:free` | The transcription model lookup returns 404, with and without `:free`. `transcribe-1-pro` and `transcribe-1` are listed | Needs a new backup, see decision D3 |
 | Prefer Groq through provider selection | OpenRouter's own pages disagree on whether this endpoint applies it | Test in M0 before relying on it |
 | `escribe <texto>` as a local command | A restricted vocabulary cannot recognize free text | Second, unrestricted local pass, see decision D4 |

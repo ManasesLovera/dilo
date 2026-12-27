@@ -1,6 +1,6 @@
 # GNOME D-Bus contract
 
-Status: protocol version 1, not implemented yet. This is the full agreement between
+Status: protocol version 1, implemented. This is the full agreement between
 the Dilo GNOME Shell extension ("the extension") and the Rust GNOME backend ("Dilo").
 Each side can be written from this document alone. MUST, MUST NOT, SHOULD and MAY have
 their RFC 2119 meaning.
@@ -166,7 +166,7 @@ drops them.
 | --- | --- | --- | --- |
 | `client-version` | `s` | empty | Dilo's version, for messages only |
 | `generation` | `t` | `0` | Dilo's current generation |
-| `hotkey` | `s` | `<Super>space` | Accelerator in GTK syntax, empty for none |
+| `hotkey` | `s` | `<Super><Alt>space` | Accelerator in GTK syntax, empty for none |
 | `logo` | `b` | `true` | Show the floating logo |
 | `logo-scale` | `u` | `2` | 1 to 8; the logo is 32 times this many stage units |
 | `language` | `s` | `es` | `es` or `en`, for the logo's status word |
@@ -179,6 +179,9 @@ A known key with the wrong type or an invalid value fails with `InvalidArguments
 | --- | --- | --- |
 | `extension-version` | `s` | For messages only |
 | `hotkey-bound` | `b` | Whether the hotkey works in this session |
+
+The user can choose another accelerator, or none, in the extension's settings. It then
+replaces the `hotkey` option, and `hotkey-bound` is about the one in use.
 
 If `hotkey-bound` is false, Dilo prints a warning and keeps running: the wake word, the
 logo and `dilo box` still work.
@@ -381,7 +384,13 @@ character is one Unicode scalar value.
   logs a warning when the layout has no such key.
 - One request uses one path for all its characters: virtual keys, or a commit through
   Shell's input method. Mixing them could change the order.
-- It never uses the clipboard and never adds Enter.
+- It never adds Enter. It uses the clipboard only as described next.
+- Clipboard paste: if the active window is an X11 client (Xwayland), no input method has
+  focus and the layout lacks a character, the extension saves the clipboard text, puts
+  the whole text there, repeats the checks, sends Ctrl+V and restores the saved text
+  after about 500 ms, or at once if the call stops, but only if the clipboard still holds
+  the pasted text. Known terminals fail with `UnsupportedText` instead. Content that is
+  not text is lost, a clipboard manager may record the text, and neither is logged.
 
 ### Signals
 

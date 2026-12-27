@@ -28,7 +28,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn autostart_commands_write_and_remove_an_xfce_only_entry() {
+fn autostart_commands_write_and_remove_an_entry_for_xfce_and_gnome() {
     let temp = temp_dir("autostart");
     let dir = temp.join("autostart");
     let exe = env!("CARGO_BIN_EXE_dilo");
@@ -48,7 +48,7 @@ fn autostart_commands_write_and_remove_an_xfce_only_entry() {
         path.display().to_string()
     );
     let text = fs::read_to_string(&path).unwrap();
-    assert!(text.contains("OnlyShowIn=XFCE;\n"), "{text}");
+    assert!(text.contains("OnlyShowIn=XFCE;GNOME;\n"), "{text}");
     assert!(
         text.contains(&format!("Exec={exe} run\n")),
         "Exec should point to the running binary: {text}"
@@ -123,6 +123,7 @@ fn bad_usage_is_rejected() {
         vec!["install-autostart", "--bogus"],
         vec!["remove-autostart", "--dir"],
         vec!["install", "extra"],
+        vec!["install-gnome-extension", "--dir"],
     ] {
         let output = Command::new(exe).args(&args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");

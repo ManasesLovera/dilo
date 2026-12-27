@@ -10,6 +10,7 @@ pub mod command;
 pub mod config;
 pub mod core;
 pub mod desktop;
+pub mod gnome;
 pub mod herdr;
 pub mod ipc;
 pub mod labels;

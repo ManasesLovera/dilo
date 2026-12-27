@@ -641,6 +641,7 @@ fn window(class: &str, geometry: Rect) -> Event {
         class: class.into(),
         geometry,
         window: 42,
+        surface: None,
     }))
 }
 
